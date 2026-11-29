@@ -1,3 +1,4 @@
+import { configuredProviderAdapter } from './provider-adapters.ts'
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
@@ -286,6 +287,7 @@ export async function runAgentSession(
     if (!last) throw Error('Provider returned no assistant message.')
     if (last.stopReason === 'error' || last.stopReason === 'aborted') throw Error(last.errorMessage || `Model stopped: ${last.stopReason}`)
     if (last.stopReason === 'length' && !last.content.some(block => block.type === 'text' && block.text.trim())) throw Error('The model reached its output limit without a reply. Retry this message.')
+    if (!last.content.some(block => block.type === 'text' && block.text.trim())) throw Error(req.settings.language === 'zh-CN' ? '模型没有返回回复正文。请重试，或切换模型后继续。' : 'The model returned no reply text. Retry or choose another model to continue.')
     emitContext(req.id, session, emit, contextState)
     emit({ id: req.id, type: 'done' })
   } finally {
@@ -692,6 +694,11 @@ export async function createModelRuntime(req: AgentRequest) {
   const selected = req.settings.providers.find(provider => provider.id === req.settings.providerId)
   const selectedModel = selected?.models?.find(model => model.id === req.settings.model)
   const id = providerId(req)
+  const adapter = configuredProviderAdapter(selected, req.settings)
+  if (adapter) {
+    runtime.registerNativeProvider(adapter)
+    return runtime
+  }
   const deepSeek = /deepseek/i.test([id, selected?.name, req.settings.model, req.settings.endpoint].filter(Boolean).join(' '))
   // Capability metadata belongs to the deployment. An absent declaration leaves
   // the endpoint's default intact; only an explicit false requests thinking off.

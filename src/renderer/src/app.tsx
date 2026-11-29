@@ -1,3 +1,4 @@
+import { SubscriptionLogin } from './subscription-login';
 import { mergeAssistantTask } from './assistant-task-merge';
 import { TaskEventRecovery } from '../../task-event-recovery';
 const taskEventRecovery = new TaskEventRecovery((id, after) => window.shun.taskEvents(id, after), id => window.shun.taskEventSequence(id));
@@ -9345,7 +9346,7 @@ function SettingsPage({
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(Error(t("Connection test timed out after 18 seconds", "连接测试已在 18 秒后超时"))), 18_000);
       });
-      const result = await Promise.race([window.shun.testModel(active.endpoint, active.apiKey, model.id, active.api), timeout]);
+      const result = await Promise.race([(active.authMode === 'subscription' ? window.shun.subscriptionTest(model.id) : window.shun.testModel(active.endpoint, active.apiKey, model.id, active.api)), timeout]);
       setDeploymentTests((current) => ({ ...current, [key]: { status: result.ok ? "success" : "error", message: result.message, latencyMs: result.latencyMs } }));
       notify({
         tone: result.ok ? "success" : "error",
@@ -9361,10 +9362,17 @@ function SettingsPage({
       if (timer) clearTimeout(timer);
     }
   };
+  const useSubscription = (provider: Provider) => {
+    const model = provider.models?.find(item => item.id === value.model) || provider.models?.[0];
+    if (!model) return;
+    update(current => ({ ...current, providerId: provider.id, endpoint: provider.endpoint, apiKey: '', model: model.id, contextWindow: model.contextWindow, maxTokens: model.maxOutputTokens, providers: [...current.providers.filter(item => item.id !== provider.id), provider] }));
+    resetProviderSetup();
+  };
   const providerSetup = (inline = false) => <form class={`provider-onboarding ${inline ? "provider-onboarding-inline" : ""}`} onSubmit={(event) => { event.preventDefault(); void finishProviderSetup(); }}>
     {!setupCatalogId ? <>
       <div class="provider-onboarding-mark"><Server /></div>
       <div class="provider-onboarding-copy"><h3>{inline ? t("Add provider", "添加 Provider") : t("Connect a model", "连接模型")}</h3></div>
+      <SubscriptionLogin zh={zh} icon={<ProviderBrandMark id="openai" name="ChatGPT" />} onConnected={useSubscription} />
       <small class="provider-picker-heading">{t("Cloud providers", "云端 Provider")}</small>
       <div class="provider-picker">
         {simpleCloudProviders.map((provider) => <button type="button" onClick={() => chooseCatalogProvider(provider)}><ProviderBrandMark id={provider.id} name={provider.name} /><span><b>{localizedName(provider, zh)}</b><small>{provider.variants?.map((variant) => localizedLabel(variant, zh)).join(" · ") || "API key"}</small></span><ChevronDown /></button>)}
@@ -9414,12 +9422,12 @@ function SettingsPage({
                 <div class="provider-list">{value.providers.map((provider) => <button class={provider.id === active.id ? "active" : ""} onClick={() => selectProvider(provider)}><ConfiguredProviderMark provider={provider} /><span><b>{configuredProviderName(provider, catalog, zh)}</b><small>{normalizeProviderModels(provider, provider.contextWindow).length} {t("deployments", "个部署")}</small></span>{provider.id === active.id && <Check />}</button>)}</div>
                 <div class="provider-editor">
                   <div class="provider-editor-heading"><span><b>{t("Provider connection", "Provider 连接")}</b><small>{active.endpoint}</small></span><span class="deployment-count">{activeModels.length} {t(activeModels.length === 1 ? "deployment" : "deployments", "个部署")}</span><button class="remove-provider" title={t("Remove provider", "移除 Provider")} onClick={removeProvider}><Trash2 /></button></div>
-                  <div class="provider-fields">
+                  {active.authMode === 'subscription' ? <SubscriptionLogin zh={zh} icon={<ProviderBrandMark id="openai" name="ChatGPT" />} onConnected={useSubscription} /> : <div class="provider-fields">
                     <label>{t("Name", "名称")}<input value={active.name} onInput={(event) => editProvider("name", event.currentTarget.value)} /></label>
                     <label>Base URL<input value={active.endpoint} onInput={(event) => editProvider("endpoint", event.currentTarget.value)} /></label>
                     <label class="wide">API key <span>{t("optional", "可选")}</span><div class="key-input"><KeyRound /><input type="password" value={active.apiKey} placeholder={t("Not required for most local servers", "多数本地服务不需要")} onInput={(event) => editProvider("apiKey", event.currentTarget.value)} /></div></label>
-                  </div>
-                  <p class="help">{t("Shun calls", "Shun 会调用")} <code>/models</code> {t("and", "和")} <code>/chat/completions</code>。</p>
+                  </div>}
+                  {active.authMode !== 'subscription' && <p class="help">{t("Shun calls", "Shun 会调用")} <code>/models</code> {t("and", "和")} <code>/chat/completions</code>。</p>}
                   <div class="provider-models-head"><span><b>{t("Deployments", "模型部署")}</b><small>{t("Each row defines one model ID and its hard context limits.", "每一行定义一个模型 ID 及其硬性上下文上限。")}</small></span><button class="add-provider" onClick={addModel}><Plus />{t("Add deployment", "添加部署")}</button></div>
                   <div class="provider-models">
                     <div class="provider-models-columns" aria-hidden="true"><span /><span>{t("Model ID", "模型 ID")}</span><span>Context</span><span>{t("Max output", "最大输出")}</span><span>{t("Test", "测试")}</span><span /></div>

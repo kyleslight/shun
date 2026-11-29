@@ -1,0 +1,125 @@
+import { registerProviderAdapter } from './provider-adapters.ts'
+import { createModels, type Credential, type CredentialStore, type OAuthAuth } from '@earendil-works/pi-ai'
+import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex'
+import type { PluginSecretStore } from './plugin-secrets.ts'
+import type { Provider, SubscriptionState } from '../shared.ts'
+
+const providerId = 'chatgpt-subscription'
+const upstream = openaiCodexProvider()
+
+/** Serialize login, logout and rotated refresh tokens across all desktop tasks. */
+export class SubscriptionCredentialStore implements CredentialStore {
+  private pending: Promise<unknown> = Promise.resolve()
+  private secrets: PluginSecretStore
+  constructor(secrets: PluginSecretStore) { this.secrets = secrets }
+  async read(id: string): Promise<Credential | undefined> {
+    const value = await this.secrets.get(id)
+    return value ? JSON.parse(value) : undefined
+  }
+  async list() {
+    const credential = await this.read(providerId)
+    return credential ? [{ providerId, type: credential.type }] : []
+  }
+  modify(id: string, fn: (current: Credential | undefined) => Promise<Credential | undefined>) {
+    const operation = this.pending.then(async () => {
+      const current = await this.read(id), next = await fn(current)
+      if (next) await this.secrets.set(id, JSON.stringify(next))
+      return next || current
+    })
+    this.pending = operation.catch(() => {})
+    return operation
+  }
+  delete(id: string) {
+    const operation = this.pending.then(() => this.secrets.delete(id))
+    this.pending = operation.catch(() => {})
+    return operation
+  }
+}
+
+export function subscriptionConfiguration(): Provider {
+  const models = [...upstream.getModels()].sort((a, b) => Number(b.id === 'gpt-5.6-sol') - Number(a.id === 'gpt-5.6-sol')).map(model => ({ id: model.id, name: model.name, contextWindow: model.contextWindow, maxOutputTokens: model.maxTokens, reasoning: model.reasoning, vision: model.input.includes('image') }))
+  return { id: providerId, name: 'ChatGPT subscription', kind: 'cloud', authMode: 'subscription', endpoint: upstream.baseUrl!, apiKey: '', contextWindow: models[0]?.contextWindow || 128000, models }
+}
+
+export class ModelSubscriptionService {
+  private state: SubscriptionState = { status: 'disconnected' }
+  private login?: AbortController
+  readonly models
+  private credentials: CredentialStore
+  private open: (url: string) => Promise<void>
+  private oauth: OAuthAuth
+  constructor(credentials: CredentialStore, open: (url: string) => Promise<void>, oauth: OAuthAuth = upstream.auth.oauth!) {
+    this.credentials = credentials; this.open = open; this.oauth = oauth
+    this.models = createModels({ credentials })
+    this.models.setProvider({ ...upstream, id: providerId, getModels: () => upstream.getModels().map(model => ({ ...model, provider: providerId })), auth: { oauth } })
+  }
+  async status(): Promise<SubscriptionState> {
+    if (this.state.status === 'pending' || this.state.status === 'error') return { ...this.state }
+    return await this.credentials.read(providerId) ? { status: 'connected', provider: subscriptionConfiguration() } : { status: 'disconnected' }
+  }
+  start(): SubscriptionState {
+    if (this.login) return { ...this.state }
+    const controller = new AbortController()
+    this.login = controller
+    this.state = { status: 'pending' }
+    void this.oauth.login({
+      signal: controller.signal,
+      prompt: async prompt => {
+        if (prompt.type === 'select' && prompt.options.some(item => item.id === 'device_code')) return 'device_code'
+        throw Error('Unsupported sign-in step.')
+      },
+      notify: event => {
+        if (this.login !== controller) return
+        if (event.type === 'device_code') {
+          this.state = { status: 'pending', code: event.userCode, url: event.verificationUri }
+          void this.open(event.verificationUri).catch(() => {})
+        }
+      },
+    }).then(async credential => {
+      await this.credentials.modify(providerId, async current => this.login === controller && !controller.signal.aborted ? credential : current)
+      if (this.login !== controller) return
+      this.state = { status: 'connected', provider: subscriptionConfiguration() }
+    }).catch(() => {
+      if (this.login === controller) this.state = { status: 'error', message: 'Sign-in did not complete. Please try again.' }
+    }).finally(() => { if (this.login === controller) this.login = undefined })
+    return { ...this.state }
+  }
+  async logout() {
+    this.login?.abort()
+    this.login = undefined
+    await this.models.logout(providerId)
+    this.state = { status: 'disconnected' }
+    return this.state
+  }
+  async auth(signal?: AbortSignal) {
+    const result = await this.models.getAuth(providerId, { signal })
+    if (!result) throw Error('Sign in to your ChatGPT subscription in Shun Settings.')
+    return result
+  }
+  async test(modelId: string) {
+    const started = Date.now()
+    try {
+      const model = this.models.getModel(providerId, modelId)
+      if (!model) throw Error('Choose a model from the subscription model list.')
+      const result = await this.models.completeSimple(model, { messages: [{ role: 'user', content: 'Reply with OK.', timestamp: Date.now() }] }, { signal: AbortSignal.timeout(15000), maxTokens: 64 })
+      if (result.stopReason === 'error' && result.errorMessage?.includes('not supported')) return { ok: false, latencyMs: Date.now() - started, message: 'This model is not available with your subscription. Choose another model.' }
+      if (result.stopReason === 'error' || !result.content.some(block => block.type === 'text' && block.text.trim())) throw Error('The model did not return a reply. Check your subscription and try again.')
+      return { ok: true, latencyMs: Date.now() - started, message: 'Model responded successfully' }
+    } catch { return { ok: false, latencyMs: Date.now() - started, message: 'Subscription connection failed. Check sign-in, model access and remaining usage.' } }
+  }
+}
+
+let service: ModelSubscriptionService | undefined
+export function configureModelSubscription(value: ModelSubscriptionService) {
+  service = value
+  registerProviderAdapter('subscription', (provider, settings) => subscriptionRuntimeProvider(provider.id, settings.model, settings.contextWindow, settings.maxTokens))
+}
+export function modelSubscription() {
+  if (!service) throw Error('Use Shun Desktop to connect your ChatGPT subscription.')
+  return service
+}
+export function subscriptionRuntimeProvider(id: string, modelId: string, contextWindow?: number, maxTokens?: number) {
+  const model = upstream.getModels().find(item => item.id === modelId)
+  if (!model) throw Error('Choose a model from the subscription model list.')
+  return { ...upstream, id, getModels: () => [{ ...model, provider: id, contextWindow: Math.min(model.contextWindow, contextWindow || model.contextWindow), maxTokens: Math.min(model.maxTokens, maxTokens || model.maxTokens) }], auth: { apiKey: { name: 'Subscription', resolve: ({ signal }: { signal: AbortSignal }) => modelSubscription().auth(signal) } } }
+}

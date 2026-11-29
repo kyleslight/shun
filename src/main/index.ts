@@ -1,3 +1,4 @@
+import { ModelSubscriptionService, SubscriptionCredentialStore, configureModelSubscription, modelSubscription } from './model-subscription'
 import { taskModelSettings } from './task-model-settings'
 import { TaskPauseBarrier } from './task-pause'
 import { reportMonitorHealth } from './monitor-health'
@@ -1076,6 +1077,10 @@ app.whenReady().then(async () => {
   const secretStore = safeStorage.isEncryptionAvailable()
     ? new EncryptedFilePluginSecretStore(join(app.getPath('userData'), 'plugin-secrets.json'), value => safeStorage.encryptString(value), value => safeStorage.decryptString(value))
     : new MemoryPluginSecretStore()
+  const subscriptionSecrets = safeStorage.isEncryptionAvailable()
+    ? new EncryptedFilePluginSecretStore(join(app.getPath('userData'), 'model-subscriptions.json'), value => safeStorage.encryptString(value), value => safeStorage.decryptString(value))
+    : new MemoryPluginSecretStore()
+  configureModelSubscription(new ModelSubscriptionService(new SubscriptionCredentialStore(subscriptionSecrets), url => shell.openExternal(url)))
   publisherIdentity = new PublisherIdentityStore(secretStore, productFetch(), process.env.SHUN_REGISTRY_URL || defaultMarketplaceUrl)
   registerPublisherIpc()
   figmaRest = new FigmaRestService(secretStore, productFetch())
@@ -1857,6 +1862,10 @@ ipcMain.handle('models:details', async (_, endpoint: string, apiKey?: string, ap
     return []
   }
 })
+ipcMain.handle('subscription:status', () => modelSubscription().status())
+ipcMain.handle('subscription:login', () => modelSubscription().start())
+ipcMain.handle('subscription:logout', () => modelSubscription().logout())
+ipcMain.handle('subscription:test', (_, model: string) => modelSubscription().test(model))
 ipcMain.handle('models:catalog', (_, force?: boolean) => loadProviderCatalog({ cacheFile: join(app.getPath('userData'), 'provider-catalog.json'), force: Boolean(force) }))
 ipcMain.handle('models:test', async (_, endpoint: string, apiKey: string | undefined, model: string, api?: ProviderApi) =>
   testModelDeployment(endpoint, apiKey, model, productFetch(), api),

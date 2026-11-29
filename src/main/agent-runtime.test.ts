@@ -1755,3 +1755,16 @@ test('an output limit with no answer is not reported as successful completion', 
     assert.equal(events.some(event => event.type === 'done'), false)
   } finally { await server.close() }
 })
+
+for (const stop of ['stop', 'length']) test(`a reasoning-only ${stop} response cannot silently complete`, async () => {
+  const server = await withServer((body, res) => sse(res, [
+    { id: 'empty', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'I should answer.' }, finish_reason: null }] },
+    { id: 'empty', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: stop }] },
+  ]))
+  const root = await mkdtemp(join(tmpdir(), 'shun-empty-reply-'))
+  const events: AgentEvent[] = []
+  try {
+    await assert.rejects(runAgentSession({ id: crypto.randomUUID(), taskId: crypto.randomUUID(), text: 'Reply please', history: [], settings: settings(server.endpoint) }, AbortSignal.timeout(10000), event => events.push(event), { agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [] }), /no reply text|without a reply|no assistant message/)
+    assert.equal(events.some(event => event.type === 'done'), false)
+  } finally { await server.close() }
+})
