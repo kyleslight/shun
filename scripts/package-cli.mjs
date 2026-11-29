@@ -15,7 +15,8 @@ if (!supported.has(target)) throw Error(`CLI packaging is not configured for ${t
 const nodeVersion = '22.23.1'
 const output = resolve(process.env.SHUN_CLI_OUTPUT || join(root, 'release-cli'))
 const temporary = await mkdtemp(join(tmpdir(), 'shun-package-'))
-const run = (file, args, cwd = temporary) => execFileSync(file, args, { cwd, stdio: 'inherit', env: process.env })
+// Windows PowerShell must resolve its own modules, not inherit PowerShell 7's archive module from the CI shell.
+const run = (file, args, cwd = temporary) => execFileSync(file, args, { cwd, stdio: 'inherit', env: file === 'powershell.exe' ? Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toLowerCase() !== 'psmodulepath')) : process.env })
 try {
   await mkdir(output, { recursive: true })
   const bundle = join(temporary, 'shun')
