@@ -490,7 +490,7 @@ test('provider settings do not claim connectivity without a real probe', async (
   assert.doesNotMatch(panel, /class=\{`test-deployment[^>]*\stitle=/)
   assert.match(panel, /t\("Testing", "测试中"\)/)
   assert.match(panel, /class="loading-spinner"/)
-  assert.match(app, /Promise\.race\(\[window\.shun\.testModel/)
+  assert.match(app, /Promise\.race\(\[\(active\.authMode === 'subscription' \? window\.shun\.subscriptionTest\(model\.id\) : window\.shun\.testModel[\s\S]*?, timeout\]\)/)
   assert.match(app, /catch \(error\)/)
   assert.match(css, /\.settings-modal \.test-deployment\{[^}]*width:62px;[^}]*display:flex/)
   assert.match(css, /Providers are edited as one connection followed by one flat deployment table\./)
