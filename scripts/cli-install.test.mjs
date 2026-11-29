@@ -61,6 +61,11 @@ test('release staging requires every platform at the same version with matching 
     assert.throws(() => stageCliRelease(source, destination, '0.1.146', root), /Rebuild every CLI artifact/)
     stageCliRelease(source, destination, '0.1.145', root)
     assert.equal(await readFile(join(destination, 'install.sh'), 'utf8'), await readFile(join(root, 'scripts/install.sh'), 'utf8'))
+    const windowsArchive = join(source, 'shun-cli-win32-x64.zip')
+    await writeFile(windowsArchive, zipSync({ 'shun\\VERSION': strToU8('0.1.145\n') }))
+    const windowsDigest = createHash('sha256').update(await readFile(windowsArchive)).digest('hex')
+    await writeFile(`${windowsArchive}.sha256`, `${windowsDigest}  shun-cli-win32-x64.zip\n`)
+    stageCliRelease(source, destination, '0.1.145', root)
     await writeFile(join(source, 'shun-cli-linux-x64.tar.gz'), 'corrupted')
     assert.throws(() => stageCliRelease(source, destination, '0.1.145', root), /checksum mismatch/)
   } finally { await rm(temporary, { recursive: true, force: true }) }
