@@ -68,6 +68,8 @@ export class RemoteRelayService {
   #state: RemoteState = { version: 2, links: [] }
   #pairing?: PairingSession
   #sockets = new Map<string, WebSocket>()
+  #peerOnline = new Map<string, boolean>()
+  #connecting = new Set<string>()
   #watched = new Map<string, Set<string>>()
   #reconnects = new Map<string, NodeJS.Timeout>()
   #reconnectAttempts = new Map<string, number>()
@@ -114,6 +116,7 @@ export class RemoteRelayService {
     this.#sendQueues.clear()
     this.#sentSequences.clear()
     this.#watched.clear()
+    this.#peerOnline.clear()
   }
 
   pairedDevices() {
@@ -148,6 +151,7 @@ export class RemoteRelayService {
     this.#sockets.delete(linkId)
     this.#sentSequences.delete(linkId)
     this.#watched.delete(linkId)
+    this.#peerOnline.delete(linkId)
     await this.#save()
     return true
   }
@@ -284,11 +288,13 @@ export class RemoteRelayService {
   }
 
   async #connectLink(link: RemoteLink) {
-    if (this.#stopped || this.#sockets.has(link.id)) return
+    if (this.#stopped || this.#sockets.has(link.id) || this.#connecting.has(link.id)) return
+    this.#connecting.add(link.id)
     remoteDebug('connecting', { id: link.id.slice(0, 8) })
     try {
-      const socket = await this.#dialer.open(`${this.#relayUrl}/v1/link/${link.channelId}?role=desktop`)
-      if (this.#stopped) return socket.close()
+      const socket = await this.#dialer.open(`${this.#relayUrl}/v1/link/${link.channelId}?role=desktop&presence=1`)
+      if (this.#stopped || !this.#state.links.includes(link)) return socket.close()
+      this.#peerOnline.delete(link.id)
       this.#sockets.set(link.id, socket)
       watchRelayMessages(socket)
       const stabilityTimer = setTimeout(() => this.#markStable(link.id), REMOTE_CONNECTION_STABLE_MS)
@@ -296,6 +302,9 @@ export class RemoteRelayService {
       remoteDebug('connected', { id: link.id.slice(0, 8) })
       socket.on('message', data => void this.#linkMessage(link, data))
       socket.on('close', (code, reason) => {
+        if (this.#sockets.get(link.id) !== socket) return
+        this.#peerOnline.delete(link.id)
+        this.#watched.delete(link.id)
         const timer = this.#stabilityTimers.get(link.id)
         if (timer) clearTimeout(timer)
         this.#stabilityTimers.delete(link.id)
@@ -309,11 +318,13 @@ export class RemoteRelayService {
     } catch (error) {
       remoteDebug('connect failed', { id: link.id.slice(0, 8), message: error instanceof Error ? error.message : String(error) })
       this.#scheduleReconnect(link)
+    } finally {
+      this.#connecting.delete(link.id)
     }
   }
 
   #scheduleReconnect(link: RemoteLink) {
-    if (this.#stopped || this.#reconnects.has(link.id)) return
+    if (this.#stopped || !this.#state.links.includes(link) || this.#reconnects.has(link.id)) return
     const attempt = this.#reconnectAttempts.get(link.id) ?? 0
     const delay = remoteReconnectDelay(attempt)
     this.#reconnectAttempts.set(link.id, attempt + 1)
@@ -332,9 +343,13 @@ export class RemoteRelayService {
   }
 
   async #linkMessage(link: RemoteLink, data: RawData) {
-    this.#markStable(link.id)
     const parsed = parseRemoteJson(data)
     if (parsed && typeof parsed === 'object' && 'type' in parsed && parsed.type === 'relay.pong') return
+    if (parsed && typeof parsed === 'object' && 'type' in parsed && parsed.type === 'relay.presence' && 'online' in parsed && typeof parsed.online === 'boolean') {
+      this.#peerOnline.set(link.id, parsed.online)
+      if (!parsed.online) this.#watched.delete(link.id)
+      return
+    }
     const frame = parsed as EncryptedFrame | null
     if (!frame || frame.version !== 1 || frame.linkId !== link.channelId || !Number.isSafeInteger(frame.sequence)) {
       remoteDebug('invalid frame', { id: link.id.slice(0, 8) })
@@ -383,6 +398,10 @@ export class RemoteRelayService {
   }
 
   async #write(link: RemoteLink, payload: ResponseFrame | { kind: 'push'; event: unknown }) {
+    // Completion/approval events remain eligible for background notification delivery.
+    // Only recoverable text increments are suppressed when the peer is disconnected.
+    if (payload.kind === 'push' && 'event' in payload && this.#peerOnline.get(link.id) === false &&
+      (payload.event as { type?: unknown } | undefined)?.type === REMOTE_DELTA_EVENT) return
     const socket = this.#sockets.get(link.id)
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       remoteDebug('send skipped while disconnected', { id: link.id.slice(0, 8), kind: payload.kind })

@@ -174,7 +174,7 @@ export function watchRelayConnection(socket: Pick<WebSocket, 'on' | 'once' | 'pi
 }
 
 /** Verify the relay's message handler, not only the network's control-frame pong. */
-export function watchRelayMessages(socket: Pick<WebSocket, 'on' | 'once' | 'send' | 'terminate'>, intervalMs = 15_000) {
+export function watchRelayMessages(socket: Pick<WebSocket, 'on' | 'once' | 'send' | 'terminate'>, intervalMs = 60_000) {
   let sequence = 0
   let pending: number | undefined
   const received = (data: unknown) => {

@@ -22,6 +22,9 @@ for (const key of ['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy']) proc
  * execution node, and can drop one side to imitate a network that went away.
  */
 function loopbackRelay() {
+  let hostFrames = 0
+  let mobileCloses = 0
+  const presencePeers = new Set<WebSocket>()
   const channels = new Map<string, Map<string, Set<WebSocket>>>()
   const upgraded = new WebSocketServer({ noServer: true })
   const roleSockets = (channelId: string, role: string) => channels.get(channelId)?.get(role) ?? new Set<WebSocket>()
@@ -43,12 +46,19 @@ function loopbackRelay() {
       const peers = roles.get(role) ?? new Set<WebSocket>()
       roles.set(role, peers)
       peers.add(client)
+      if (url.searchParams.get('presence') === '1') presencePeers.add(client)
+      const presence = () => {
+        const online = [...roleSockets(channelId, 'mobile')].some(peer => peer.readyState === WebSocket.OPEN)
+        for (const peer of roleSockets(channelId, 'desktop')) if (presencePeers.has(peer) && peer.readyState === WebSocket.OPEN) peer.send(JSON.stringify({ type: 'relay.presence', online }))
+      }
+      if (match[1] === 'link') presence()
       client.on('message', (data, isBinary) => {
+        if (match[1] === 'link' && role === 'desktop') hostFrames++
         for (const peer of roleSockets(channelId, role === 'desktop' ? 'mobile' : 'desktop')) {
           if (peer.readyState === WebSocket.OPEN) peer.send(data, { binary: isBinary })
         }
       })
-      client.on('close', () => peers.delete(client))
+      client.on('close', () => { peers.delete(client); presencePeers.delete(client); if (match[1] === 'link') { presence(); if (role === 'mobile') mobileCloses++ } })
     })
   })
   const listening = new Promise<string>(resolve => server.listen(0, '127.0.0.1', () => {
@@ -57,6 +67,7 @@ function loopbackRelay() {
   }))
   return {
     url: listening,
+    stats: () => ({ hostFrames, mobileCloses }),
     /** Everything a role holds, closed at once: the link has to notice and recover. */
     drop(role: string) {
       for (const roles of channels.values()) for (const socket of roles.get(role) ?? []) socket.close()
@@ -209,6 +220,7 @@ test('a controller that names the task it is looking at is streamed it, and stil
     await until(() => remote.host.pairedDevices()[0]?.connected, 'the execution node to hold the link')
     const received = () => remote.batches.flatMap(batch => batch.events)
 
+    await remote.client.request(desktop.id, 'tasks.list')
     // A controller that has said nothing is sent everything. The phone client
     // is written against this call not existing, and reading its silence as
     // "watching nothing" would cut the stream out of its own conversation.
@@ -535,4 +547,58 @@ test('a device paired to this machine is listed by name and can be let go', asyn
   } finally {
     await remote.stop()
   }
+})
+
+
+test('offline controllers suppress text frames and reconnect restores streaming', async () => {
+  const remote = await harness()
+  await remote.host.start(); await remote.client.start()
+  try {
+    const pairing = await remote.host.beginPairing('Studio Mac')
+    await remote.client.pair(pairing.qr)
+    await until(() => remote.client.desktops().some(item => item.connected), 'connection')
+    await remote.host.pushTaskEvent(taskEvent(1))
+    await until(() => remote.batches.length, 'first frame')
+    remote.client.stop()
+    await until(() => remote.relay.stats().mobileCloses > 0, 'offline notification')
+    // Allow the notification to reach the host before measuring the background run.
+    await new Promise(resolve => setTimeout(resolve, 30))
+    const baseline = remote.relay.stats().hostFrames
+    for (let i = 2; i < 1002; i++) await remote.host.pushTaskEvent(taskEvent(i))
+    await new Promise(resolve => setTimeout(resolve, 30))
+    assert.equal(remote.relay.stats().hostFrames, baseline)
+    await remote.host.pushTaskEvent(otherTaskRunEvent(1001))
+    await until(() => remote.relay.stats().hostFrames === baseline + 1, 'non-stream event remains eligible while offline')
+    await remote.client.start()
+    const reconnected = await until(() => remote.client.desktops().find(item => item.connected), 'reconnection')
+    await remote.client.request(reconnected.id, 'tasks.list')
+    await remote.host.pushTaskEvent(taskEvent(1002))
+    await until(() => remote.batches.some(batch => batch.events.some(event => event.seq === 1002)), 'resumed stream')
+  } finally { await remote.stop() }
+})
+
+
+test('background watch list keeps completion and approval notifications while suppressing text', async () => {
+  const remote = await harness()
+  await remote.host.start(); await remote.client.start()
+  try {
+    const pairing = await remote.host.beginPairing('Studio Mac')
+    await remote.client.pair(pairing.qr)
+    const desktop = await until(() => remote.client.desktops().find(item => item.connected), 'connection')
+    await remote.client.watchTasks(desktop.id, [])
+    await until(() => remote.commands.includes('task.watch'), 'background watch declaration')
+    await remote.client.request(desktop.id, 'tasks.list')
+    await remote.host.pushTaskEvent(taskEvent(1))
+    await remote.host.pushTaskEvent({ taskId: 'task_1', seq: 2, at: Date.now(), payload: {
+      type: 'agent', runId: 'run_1', event: { id: 'run_1', type: 'done' },
+    } })
+    await remote.host.pushTaskEvent({ taskId: 'task_1', seq: 3, at: Date.now(), payload: {
+      type: 'remote', event: { kind: 'confirmation.request', id: 'approval_1', title: 'Confirm action' },
+    } })
+    await until(() => remote.batches.flatMap(batch => batch.events).some(event => event.type === 'approval.request'), 'approval notification')
+    const events = remote.batches.flatMap(batch => batch.events)
+    assert.ok(events.some(event => event.type === 'run.finished'))
+    assert.ok(!events.some(event => event.type === 'turn.delta'))
+    assert.deepEqual(await remote.client.request(desktop.id, 'tasks.list'), [])
+  } finally { await remote.stop() }
 })

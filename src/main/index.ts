@@ -1,3 +1,4 @@
+import { RemoteDeltaBuffer } from './remote-delta-buffer.ts'
 import { ModelSubscriptionService, SubscriptionCredentialStore, configureModelSubscription, modelSubscription } from './model-subscription'
 import { taskModelSettings } from './task-model-settings'
 import { TaskPauseBarrier } from './task-pause'
@@ -5398,47 +5399,17 @@ function fileName(value: string) {
   return value.trim().replace(/[^a-z0-9\u4e00-\u9fff_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'shun-task'
 }
 
-const pendingDurableDeltas = new Map<string, { taskId: string; runId: string; text: string; timer: NodeJS.Timeout }>()
-/**
- * How often a streamed reply is coalesced into one frame.
- *
- * This was 16 ms — one frame per display tick — on the reasoning that text
- * should arrive as often as the screen can draw it. But what is being paced is
- * text, and a person reads text at a few updates a second at most: sixty frames
- * a second bought nothing anybody could see, and every one of them is a frame
- * the relay forwards, meters against its request allowance, and wakes a Durable
- * Object to carry. A streamed reply is the largest thing this product spends,
- * and it is spent in frames.
- *
- * At 100 ms a reply still begins painting within a tenth of a second of the
- * model producing it — below what anyone notices — while a long answer stops
- * repainting itself sixty times a second on its way in. Terminal output keeps
- * its own 40 ms flush: that carries keystroke echo, which is the one place a
- * delay of this size would be felt.
- */
-const REMOTE_DELTA_FLUSH_INTERVAL_MS = 100
+const remoteDeltas = new RemoteDeltaBuffer((taskId, runId, text) => {
+  const event: AgentEvent = { id: runId, type: 'delta', text }
+  void taskEvents.append(taskId, { type: 'agent', runId, event }).catch(error => console.error('[task-events]', error))
+})
 
 function persistAgentEvent(taskId: string | undefined, event: AgentEvent) {
   if (!taskId || event.type === 'reasoning') return
-  const key = `${taskId}\0${event.id}`
   if (event.type === 'delta') {
-    const existing = pendingDurableDeltas.get(key)
-    if (existing) { existing.text += event.text || ''; return }
-    const timer = setTimeout(() => flushDurableDelta(key), REMOTE_DELTA_FLUSH_INTERVAL_MS)
-    timer.unref()
-    pendingDurableDeltas.set(key, { taskId, runId: event.id, text: event.text || '', timer })
+    remoteDeltas.push(taskId, event.id, event.text || '')
     return
   }
-  flushDurableDelta(key)
+  remoteDeltas.flush(taskId, event.id)
   void taskEvents.append(taskId, { type: 'agent', runId: event.id, event }).catch(error => console.error('[task-events]', error))
-}
-
-function flushDurableDelta(key: string) {
-  const pending = pendingDurableDeltas.get(key)
-  if (!pending) return
-  clearTimeout(pending.timer)
-  pendingDurableDeltas.delete(key)
-  if (!pending.text) return
-  const event: AgentEvent = { id: pending.runId, type: 'delta', text: pending.text }
-  void taskEvents.append(pending.taskId, { type: 'agent', runId: pending.runId, event }).catch(error => console.error('[task-events]', error))
 }
