@@ -4672,20 +4672,20 @@ export function App() {
             </div>
           )}
         </div>
-        <nav class="nav sidebar-utilities" aria-label={zh ? '应用' : 'Application'}>
-          <button class={!showSchedules && showPlugins ? "active" : ""} onClick={() => { setShowPlugins(true); setShowSchedules(false); setShowRemote(false); setShowArchived(false); setSearching(false); setItemMenu(''); }}><Blocks /><span>{zh ? '插件' : 'Plugins'}</span></button>
-          <details class="sidebar-devices" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) event.currentTarget.removeAttribute('open'); }} onKeyDown={event => { if (event.key === 'Escape') event.currentTarget.removeAttribute('open'); }}>
-            <summary class={showRemote ? 'active' : ''}><Monitor /><span>{zh ? '设备' : 'Devices'}</span><ChevronDown /></summary>
-            <div class="device-menu" onClick={event => event.currentTarget.parentElement?.removeAttribute('open')}>
-              <button onClick={() => void beginPairing()}><Smartphone /><span>{zh ? '连接手机' : 'Connect phone'}</span></button>
-              <button onClick={() => { setShowRemote(true); setShowPlugins(false); setShowSchedules(false); setShowArchived(false); setSearching(false); setItemMenu(''); }}><Monitor /><span>{zh ? '远程电脑' : 'Remote computers'}</span></button>
-            </div>
-          </details>
-          <button onClick={() => setShowSettings(true)}><SettingsIcon /><span>{zh ? '设置' : 'Settings'}</span></button>
-        </nav>
         <footer class="sidebar-footer">
+          <nav class="nav sidebar-utilities" aria-label={zh ? '应用' : 'Application'}>
+            <button aria-label={zh ? "插件" : "Plugins"} title={zh ? "插件" : "Plugins"} class={!showSchedules && showPlugins ? "active" : ""} onClick={() => { setShowPlugins(true); setShowSchedules(false); setShowRemote(false); setShowArchived(false); setSearching(false); setItemMenu(''); }}><Blocks /><span>{zh ? '插件' : 'Plugins'}</span></button>
+            <details class="sidebar-devices" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) event.currentTarget.removeAttribute('open'); }} onKeyDown={event => { if (event.key === 'Escape') event.currentTarget.removeAttribute('open'); }}>
+              <summary aria-label={zh ? "设备" : "Devices"} title={zh ? "设备" : "Devices"} class={showRemote ? 'active' : ''}><Monitor /><span>{zh ? '设备' : 'Devices'}</span><ChevronDown /></summary>
+              <div class="device-menu" onClick={event => event.currentTarget.parentElement?.removeAttribute('open')}>
+                <button onClick={() => void beginPairing()}><Smartphone /><span>{zh ? '连接手机' : 'Connect phone'}</span></button>
+                <button onClick={() => { setShowRemote(true); setShowPlugins(false); setShowSchedules(false); setShowArchived(false); setSearching(false); setItemMenu(''); }}><Monitor /><span>{zh ? '远程电脑' : 'Remote computers'}</span></button>
+              </div>
+            </details>
+            <button aria-label={zh ? "设置" : "Settings"} title={zh ? "设置" : "Settings"} onClick={() => setShowSettings(true)}><SettingsIcon /><span>{zh ? '设置' : 'Settings'}</span></button>
+          </nav>
           <details class="sidebar-more" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) event.currentTarget.removeAttribute('open'); }} onKeyDown={event => { if (event.key === 'Escape') { event.currentTarget.removeAttribute('open'); event.currentTarget.querySelector('summary')?.focus(); } }}>
-            <summary aria-label={zh ? '更多' : 'More'}><MoreHorizontal /></summary>
+            <summary aria-label={zh ? '更多' : 'More'} title={zh ? '更多' : 'More'}><MoreHorizontal /></summary>
             <div onClick={() => document.querySelector('.sidebar-more')?.removeAttribute('open')}>
               <button onClick={() => { setShowSchedules(true); setShowPlugins(false); setShowRemote(false); setShowArchived(false); setSearching(false); }}><Clock />{zh ? '日程' : 'Schedule'}</button>
               <button onClick={() => { setShowArchived(x => !x); setShowRemote(false); setShowSchedules(false); setShowPlugins(false); setSearching(false); setItemMenu(''); }}><Archive />{zh ? '已归档' : 'Archived'}</button>

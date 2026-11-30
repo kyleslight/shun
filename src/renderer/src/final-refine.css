@@ -1295,8 +1295,8 @@
 /* Personal navigation: conversation above, application tools below. */
 .sidebar .sidebar-primary{margin:12px 3px 16px;display:flex;flex-direction:column;gap:2px}
 .sidebar-primary .assistant-mark{width:19px;height:19px;flex:none;animation:none;transform:none}
-.sidebar .sidebar-utilities{margin:6px 0 0;padding:8px 0 4px;border-top:1px solid var(--sidebar-divider);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;align-items:center;flex:0 0 auto}
-.sidebar .sidebar-footer{margin-top:0!important;border-top:0}
+.sidebar .sidebar-utilities{margin:0;padding:0;border:0;display:flex;gap:2px;align-items:center;flex:0 0 auto}
+.sidebar .sidebar-footer{margin-top:6px!important;border-top:1px solid var(--sidebar-divider);padding:8px 0 0!important;min-height:41px;flex:0 0 auto;flex-wrap:nowrap;justify-content:flex-start;gap:2px}
 .sidebar-devices{position:relative;-webkit-app-region:no-drag}
 .sidebar-devices summary{list-style:none;display:flex;align-items:center;gap:11px;height:var(--sidebar-item-height);padding:0 10px;border-radius:var(--sidebar-item-radius);color:var(--text-2);font-size:14px;cursor:pointer}
 .sidebar-devices summary::-webkit-details-marker{display:none}
@@ -1319,11 +1319,16 @@
 .assistant-header .header-actions .assistant-details{width:34px;height:34px;border-radius:10px}
 .assistant-header .assistant-details:hover{background:var(--hover-bg);color:var(--text-1)}
 
-:root .sidebar .sidebar-utilities>button,.sidebar .sidebar-utilities .sidebar-devices>summary{width:100%;min-width:0;height:34px;min-height:34px;padding:0 2px;display:flex;align-items:center;gap:4px;justify-content:center;font-size:10px;white-space:nowrap}
-.sidebar .sidebar-utilities>button>span,.sidebar .sidebar-utilities summary>span{margin:0;min-width:0;font-size:10px;line-height:1;white-space:nowrap}
-.sidebar .sidebar-utilities>button>svg,.sidebar .sidebar-utilities summary>svg{width:14px;height:14px;flex:0 0 14px}
+:root .sidebar .sidebar-utilities>button,.sidebar .sidebar-utilities .sidebar-devices>summary{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:flex;align-items:center;gap:0;justify-content:center;white-space:nowrap}
+.sidebar .sidebar-utilities>button>span,.sidebar .sidebar-utilities summary>span{display:none}
+.sidebar .sidebar-utilities>button>svg,.sidebar .sidebar-utilities summary>svg{width:16px;height:16px;flex:0 0 16px}
 .sidebar .sidebar-utilities summary>svg:last-child{display:none}
-.sidebar .sidebar-devices .device-menu{left:50%;right:auto;transform:translateX(-50%);width:178px}
-.sidebar .sidebar-footer{min-height:28px;padding-top:0!important}
+.sidebar .sidebar-devices .device-menu{left:-34px;right:auto;transform:none;width:178px}
+.sidebar .sidebar-footer .sidebar-more{flex:0 0 32px}
+.sidebar .sidebar-footer .sidebar-more>summary{width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center}
+.sidebar .sidebar-footer .sidebar-more>div{left:-102px;right:auto}
+.sidebar .sidebar-footer .sidebar-version{margin-left:auto;padding:0 2px;font-size:10px}
+.sidebar .sidebar-footer .sidebar-update{margin-left:auto;min-width:0;max-width:calc(100% - 136px);overflow:hidden}
+.sidebar .sidebar-footer .sidebar-update>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .sidebar .sidebar-primary button>svg,.sidebar .sidebar-primary button>.assistant-mark{width:19px;height:19px;flex:0 0 19px}
