@@ -78,3 +78,20 @@ test('another task does not wait for a slow compaction cancellation', async () =
   finish()
   await sameSession
 })
+
+test('personal maintenance leaves growth room and cannot loop on a high post-compaction baseline', async () => {
+  const { AssistantMaintenanceBudget } = await import('./assistant-idle-maintenance.ts')
+  const budget = new AssistantMaintenanceBudget()
+  assert.equal(budget.shouldSchedule('a', 25000, 0), true)
+  budget.completed('a', 1000)
+  assert.equal(budget.shouldSchedule('a', 25000, 2000), false)
+  assert.equal(budget.shouldSchedule('a', 25000, 100000), false)
+  assert.equal(budget.shouldSchedule('a', 28500, 100000), false)
+  assert.equal(budget.shouldSchedule('a', 30000, 100000), true)
+  budget.completed('a', 100000)
+  assert.equal(budget.shouldSchedule('a', 14000, 101000), false)
+  assert.equal(budget.shouldSchedule('a', 25000, 102000), false)
+  assert.equal(budget.shouldSchedule('a', 25000, 170000), true)
+  assert.equal(budget.shouldSchedule('a', 32768, 102000), true, 'burst ceiling still permits recovery')
+  assert.equal(budget.shouldSchedule('b', 25000, 102000), true, 'independent task is unaffected')
+})

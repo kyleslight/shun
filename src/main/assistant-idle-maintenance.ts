@@ -43,3 +43,18 @@ export class AssistantIdleMaintenance {
     this.arm()
   }
 }
+
+/** Keep a useful gap between successful personal-session compactions.
+ * Observe provider-derived working-set usage; native summary estimates are not
+ * comparable to the next request's actual usage, especially for non-Latin text. */
+export class AssistantMaintenanceBudget {
+  private recent = new Map<string, { finishedAt: number; baseline?: number }>()
+  completed(taskId: string, now = Date.now()) { this.recent.set(taskId, { finishedAt: now }) }
+  shouldSchedule(taskId: string, tokens: number, now = Date.now()) {
+    const previous = this.recent.get(taskId)
+    if (previous) previous.baseline = Math.min(previous.baseline ?? tokens, tokens)
+    if (tokens < 24_576) return false
+    if (!previous || tokens >= 32_768) return true
+    return now - previous.finishedAt >= 60_000 && tokens - previous.baseline! >= 4096
+  }
+}

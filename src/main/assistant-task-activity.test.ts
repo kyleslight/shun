@@ -82,3 +82,17 @@ test('child snapshot exposes bounded pending delivery data without copying its f
   assert.equal(snapshot.pendingMessages[0].content.truncated, true)
   assert.ok(snapshot.pendingMessages[0].content.text.length < 650)
 })
+
+test('full report content is recoverable in bounded exact pages, including the middle', () => {
+  const t = task()
+  t.turns[11].content = 'start ' + '正文'.repeat(6000) + ' end'
+  let offset: number | undefined = 0, recovered = ''
+  while (offset !== undefined) {
+    const page: { text: string; nextContentOffset?: number } = readAssistantTaskActivity(t, false, { turnId: '11', contentOffset: offset }).turns[0].content
+    assert.ok(page.text.length <= 4000)
+    recovered += page.text
+    offset = 'nextContentOffset' in page ? page.nextContentOffset : undefined
+  }
+  assert.equal(recovered, t.turns[11].content)
+  assert.throws(() => readAssistantTaskActivity(t, false, { contentOffset: 0 }), /requires a turnId/)
+})

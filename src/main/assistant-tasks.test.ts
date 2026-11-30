@@ -116,3 +116,14 @@ test('stale window saves cannot clear a paused child or restore a resumed pause'
   assert.equal(mergeAssistantTasks([{ ...child, assistantPaused: true }], [child])[0].assistantPaused, true)
   assert.equal(mergeAssistantTasks([child], [{ ...child, assistantPaused: true }])[0].assistantPaused, undefined)
 })
+
+test('stale interface saves preserve delegated goals and attributed reports', () => {
+  const child = { id: 'child', parentTaskId: 'parent', title: 'MCP', workspace: '', turns: [], createdAt: 1, updatedAt: 2,
+    assignment: { goal: 'Implement MCP', requirements: ['Read documents'], sourceTaskId: 'parent', sourceMessageIds: ['original'] },
+    assistantReport: { runId: 'run', reportedAt: 2, report: { goal: 'Implement MCP', status: 'partial' as const, summary: 'Started', evidence: [], remaining: ['Read tool'], completedRequirements: [] } },
+  }
+  const { assignment: _assignment, assistantReport: _report, ...stale } = child
+  const merged = mergeAssistantTasks([child], [stale])[0]
+  assert.deepEqual(merged.assignment, child.assignment)
+  assert.deepEqual(merged.assistantReport, child.assistantReport)
+})

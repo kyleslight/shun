@@ -93,3 +93,16 @@ test('personal burst budget excludes active fixed instructions and tool schemas'
   assert.deepEqual(hooks.session_before_compact({ reason: 'threshold', preparation: { tokensBefore: 39000 } }, context), { cancel: true })
   assert.equal(hooks.session_before_compact({ reason: 'threshold', preparation: { tokensBefore: 42000 } }, context), undefined)
 })
+
+test('personal compaction retention and summary leave room below the next maintenance threshold', () => {
+  const request = { text: '', settings: { contextWindow: 524288 } } as AgentRequest
+  const policy = assistantContextPolicy(request, 'assistant')
+  assert.equal(policy.workingSetTokens, 24576)
+  assert.equal(policy.compactionSettings!.keepRecentTokens, 4096)
+  const hooks: Record<string, (event: any) => any> = {}
+  assistantForegroundContextExtension(request)({ on: (name: string, fn: any) => { hooks[name] = fn } } as any)
+  const preparation = { tokensBefore: 90000, settings: policy.compactionSettings }
+  hooks.session_before_compact({ reason: 'manual', preparation })
+  assert.equal(preparation.settings!.reserveTokens, 2048)
+  assert.equal(preparation.settings!.keepRecentTokens, 4096)
+})

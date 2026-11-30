@@ -60,7 +60,7 @@ export function mergeAssistantTasks(stored: Task[], incoming: Task[]): Task[] {
     if (!held || held === task || (!held.purpose && !held.parentTaskId)) return task
     const ids = new Set(task.turns.map(turn => turn.id))
     const updates = held.turns.filter(turn => turn.id.startsWith('update-') && !ids.has(turn.id))
-    return { ...task, purpose: held.purpose, parentTaskId: held.parentTaskId, scheduleId: held.scheduleId,
+    return { ...task, assistantReport: held.assistantReport, assignment: held.assignment, purpose: held.purpose, parentTaskId: held.parentTaskId, scheduleId: held.scheduleId,
       assistantPaused: held.assistantPaused, lastDirectMessageAt: held.lastDirectMessageAt, assistantFollowUps: held.assistantFollowUps, assistantDeliveries: held.assistantDeliveries, turns: [...task.turns, ...updates] }
   })
   const ids = new Set(next.map(task => task.id))

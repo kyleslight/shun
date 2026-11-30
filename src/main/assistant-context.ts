@@ -16,7 +16,7 @@ export function assistantContextPolicy(request: AgentRequest, purpose?: string, 
     workingSetTokens,
     compactionSettings: {
       reserveTokens: physicalWindow - workingSetTokens + headroom,
-      keepRecentTokens: Math.min(personal ? 8_192 : 12_288, Math.floor(physicalWindow / 4), Math.floor(workingSetTokens / (personal ? 2 : 4))),
+      keepRecentTokens: Math.min(personal ? 4_096 : 12_288, Math.floor(physicalWindow / 4), Math.floor(workingSetTokens / (personal ? 2 : 4))),
     },
   }
 }
@@ -37,7 +37,7 @@ export function assistantForegroundContextExtension(request: AgentRequest, defer
       if (signal?.aborted) return { cancel: true }
       // Selection of retained entries is already complete. Bound only the
       // summarizer output budget, not the physical-window trigger or transcript.
-      if (event.preparation.settings) event.preparation.settings = { ...event.preparation.settings, reserveTokens: Math.min(event.preparation.settings.reserveTokens, deferThreshold ? 4096 : 8192) }
+      if (event.preparation.settings) event.preparation.settings = { ...event.preparation.settings, reserveTokens: Math.min(event.preparation.settings.reserveTokens, deferThreshold ? 2048 : 8192) }
       if (event.reason === 'manual' || event.willRetry) return
       if (completedAnswer) return { cancel: true }
       // A queued next message must not pay for a soft working-set threshold.

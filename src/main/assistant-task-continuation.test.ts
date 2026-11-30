@@ -81,3 +81,12 @@ test('a cancelled coordinator delivery cannot execute later behind another deliv
   await first
   await rejected
 })
+
+test('mismatched task goals cannot enqueue, interrupt or redirect another task', async () => {
+  const child = { id: 'mcp', title: 'MCP task', parentTaskId: 'assistant', assignment: { goal: 'Implement MCP', requirements: [], sourceTaskId: 'assistant', sourceMessageIds: [] } } as any
+  const touched: string[] = []
+  await assert.rejects(continueAssistantTask([child], 'assistant', { taskId: 'mcp', expectedGoal: 'Implement GPUI desktop', prompt: 'Use Mac' }, {
+    active: () => 'run', enqueue: async () => { touched.push('enqueue') }, stop: async () => { touched.push('stop') }, run: async () => { touched.push('run'); return child },
+  }), /goal does not match/)
+  assert.deepEqual(touched, [])
+})

@@ -121,3 +121,16 @@ test('long child reports have bounded context excerpts and recoverable task refe
   assert.equal(reports[0].text, text)
   assert.equal(result.message.details.ids.length, 10)
 })
+
+test('child instructions carry its persisted goal and require an evidenced report without changing the parent path', async () => {
+  const { assistantContextExtension } = await import('./assistant-memory.ts')
+  const hooks = new Map<string, any>()
+  const assignment = { goal: 'Implement MCP', requirements: ['Read documents', 'Update documents'], sourceTaskId: 'parent', sourceMessageIds: ['mixed'] }
+  await assistantContextExtension({ personal: false, assignment, childGoal: assignment.goal, onResult: () => {}, readUpdates: async () => [] })({ on: (name: string, hook: any) => hooks.set(name, hook) } as any)
+  const result = await hooks.get('before_agent_start')({ systemPrompt: 'Base' }, {})
+  assert.match(result.systemPrompt, /Implement MCP/)
+  assert.match(result.systemPrompt, /Read documents/)
+  assert.match(result.systemPrompt, /assistant_task_report/)
+  assert.match(result.systemPrompt, /report partial or blocked/)
+  assert.match(result.systemPrompt, /reference to another project is context/)
+})

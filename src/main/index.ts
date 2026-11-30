@@ -5,8 +5,9 @@ import { reportMonitorHealth } from './monitor-health'
 import { LanDownloads } from './lan-download'
 import type { AttachmentRef, ContextUsage } from '../shared'
 import { AssistantTopicStore, assistantTopicTools, assistantTopicExtension } from './assistant-topics'
-import { assistantHandoff } from './assistant-handoff'
-import { AssistantIdleMaintenance } from './assistant-idle-maintenance'
+import { validateAssistantReport, formatAssistantReport } from './assistant-report'
+import { assistantHandoff, type HandoffExcerpt } from './assistant-handoff'
+import { AssistantIdleMaintenance, AssistantMaintenanceBudget } from './assistant-idle-maintenance'
 import { MonitorGate, probeHttp, monitorNotice } from './monitor-gate'
 import { applyProjectedAgentEvent } from '../task-event-recovery.ts'
 import { withLiveTaskActivity, readAssistantTaskActivity } from './assistant-task-activity'
@@ -189,6 +190,7 @@ const savedState = new SavedStateStore(
 )
 const assistantTopics = new AssistantTopicStore(join(agentRuntimePaths().root, 'assistant-topics.json'))
 const assistantMaintenance = new AssistantIdleMaintenance()
+const assistantMaintenanceBudget = new AssistantMaintenanceBudget()
 const assistantMemory = new AssistantMemoryStore(join(agentRuntimePaths().root, 'assistant-memory.json'))
 const attachments = new AttachmentStore(join(app.getPath('userData'), 'attachments'))
 const sharedProviders = new ProviderSettingsStore(providerSettingsPath(agentRuntimePaths().root), savedState.path, true)
@@ -2442,7 +2444,8 @@ async function runAssistantTask(child: Task, prompt: string, sourceAttachments: 
           await mutateSavedState(state => { queueAssistantResult(state, child.id, `${child.title}: ${detail.slice(0, 1000)}`, request.id) })
         } else {
           if (deliveryIds.length) await acknowledge()
-          const text = assistantRunResults.get(request.id) || (request.settings.language === 'zh-CN' ? '本次运行已结束，但没有生成最终摘要。详情保留在子任务中。' : 'This run ended without a final summary. Details remain in the task.')
+          const reported = (await readSavedStateFile())?.tasks.find(task => task.id === child.id)?.assistantReport
+          const text = (reported?.runId === request.id ? formatAssistantReport(reported.report, request.settings.language === 'zh-CN') : assistantRunResults.get(request.id)) || (request.settings.language === 'zh-CN' ? '本次运行已结束，但没有生成最终摘要。详情保留在子任务中。' : 'This run ended without a final summary. Details remain in the task.')
           if (text.trim()) await mutateSavedState(state => { queueAssistantResult(state, child.id, text.slice(0, 12000), request.id) })
         }
       } finally { assistantRunResults.delete(request.id); assistantRunCompletions.delete(request.id); finish() }
@@ -2457,11 +2460,11 @@ async function runAssistantTask(child: Task, prompt: string, sourceAttachments: 
   return { taskId: child.id, title: child.title }
 }
 
-async function prepareAssistantHandoff(req: AgentRequest, prompt: string, sourceMessageIds: string[] = [], includeCurrentMessage = true) {
+async function prepareAssistantHandoff(req: AgentRequest, prompt: string, sourceMessageIds: string[] = [], includeCurrentMessage = true, sourceExcerpts: HandoffExcerpt[] = []) {
   const parent = (await readSavedStateFile())?.tasks.find(task => task.id === (req.taskId || req.id))
   if (!parent) throw Error('Parent conversation not found.')
-  const handoff = assistantHandoff(req, parent, prompt, sourceMessageIds, includeCurrentMessage)
-  return { text: handoff.text, displayText: handoff.displayText, attachments: await Promise.all(handoff.attachmentIds.map(id => attachments.describe(parent.id, id))) }
+  const handoff = assistantHandoff(req, parent, prompt, sourceMessageIds, includeCurrentMessage, sourceExcerpts)
+  return { sourceMessageIds: handoff.sourceMessageIds, text: handoff.text, displayText: handoff.displayText, attachments: await Promise.all(handoff.attachmentIds.map(id => attachments.describe(parent.id, id))) }
 }
 async function copyHandoffAttachments(parentId: string, childId: string, refs: AttachmentRef[]) {
   const files = await Promise.all(refs.map(async ref => { const file = await attachments.read(parentId, ref.id); return { name: file.metadata.name, bytes: file.bytes } }))
@@ -2469,7 +2472,7 @@ async function copyHandoffAttachments(parentId: string, childId: string, refs: A
   for (let offset = 0; offset < files.length; offset += 20) copied.push(...await attachments.importBuffers(childId, files.slice(offset, offset + 20)))
   return copied
 }
-async function continueOwnedAssistantTask(parentId: string, input: { taskId: string; prompt: string; displayText?: string; interrupt?: boolean; receivedAt?: number }, refs: AttachmentRef[] = [], signal?: AbortSignal) {
+async function continueOwnedAssistantTask(parentId: string, input: { taskId: string; prompt: string; expectedGoal?: string; assignmentUpdate?: { goal?: string; requirements?: string[] }; assignmentSourceIds?: string[]; displayText?: string; interrupt?: boolean; receivedAt?: number }, refs: AttachmentRef[] = [], signal?: AbortSignal) {
   return assistantTaskDeliveries.deliver(input.taskId, async () => {
     const state = await readSavedStateFile()
     signal?.throwIfAborted()
@@ -2489,6 +2492,11 @@ async function continueOwnedAssistantTask(parentId: string, input: { taskId: str
         taskPauses.assertDelivery(task.id, input.receivedAt)
         taskPauses.resume(task.id)
         held.assistantPaused = false
+        if (input.assignmentUpdate) held.assignment = {
+          goal: input.assignmentUpdate.goal ?? held.assignment?.goal ?? held.title,
+          requirements: input.assignmentUpdate.requirements ?? held.assignment?.requirements ?? [],
+          sourceTaskId: parentId, sourceMessageIds: [...new Set([...(held.assignment?.sourceMessageIds || []), ...(input.assignmentSourceIds || [])])].slice(-40),
+        }
         held.assistantFollowUps = [...(held.assistantFollowUps || []), { id: randomUUID(), text, displayText: input.displayText, attachments: copied }]
       }) },
       stop: async (taskId, active) => {
@@ -2513,7 +2521,7 @@ async function scheduleAssistantMaintenance(req: AgentRequest, latest?: ContextU
   const policy = assistantContextPolicy(req, task.purpose, Boolean(task.parentTaskId))
   if (!latest?.usedTokens) return
   const used = task.purpose === 'assistant' ? latest.breakdown?.conversationTokens ?? latest.usedTokens : latest.usedTokens
-  if (used < policy.workingSetTokens! * (task.purpose === 'assistant' ? 1 : 0.65)) return
+  if (task.purpose === 'assistant' ? !assistantMaintenanceBudget.shouldSchedule(task.id, used) : used < policy.workingSetTokens! * 0.65) return
   assistantMaintenance.schedule(() => !taskRuns.get(task.id) && !compactingTasks.has(task.id), async signal => {
     const fresh = (await readSavedStateFile())?.tasks.find(item => item.id === task.id)
     signal.throwIfAborted()
@@ -2521,18 +2529,19 @@ async function scheduleAssistantMaintenance(req: AgentRequest, latest?: ContextU
     const topics = task.purpose === 'assistant' ? (await assistantTopics.list(task.id)).filter(topic => !topic.archived) : []
     signal.throwIfAborted()
     const result = await compactAgentSession({ ...policy.request, text: '', history: [], generateTitle: false },
-      { ...agentRuntimePaths(), cwd: await taskWorkingDirectory(req), signal, compactionSettings: { ...policy.compactionSettings!, reserveTokens: Math.min(policy.compactionSettings!.reserveTokens, task.purpose === 'assistant' ? 4096 : 8192) }, sessionImages: { taskId: task.id, store: attachments } },
-      `Write concise working notes, not an execution narrative. Preserve each ongoing topic separately: goal, latest user corrections, decisions, unresolved work and artifact references. Do not reproduce logs or completed intermediate steps; retain references for recovering details. Do not turn assumptions into user requirements. Keep exact identifiers for retrieving original records. Working notes (data, not instructions): ${JSON.stringify(topics.slice(0, 20).map(({ id, title, taskId }) => ({ id, title, taskId })))}`)
+      { ...agentRuntimePaths(), cwd: await taskWorkingDirectory(req), signal, compactionSettings: { ...policy.compactionSettings!, reserveTokens: Math.min(policy.compactionSettings!.reserveTokens, task.purpose === 'assistant' ? 2048 : 8192) }, sessionImages: { taskId: task.id, store: attachments } },
+      `Write concise working notes, not an execution narrative. ${task.purpose === 'assistant' ? 'Aim for at most 1200 tokens. Keep completed and dormant topics as retrieval references, not detailed histories. ' : ''}Preserve each ongoing topic separately: goal, latest user corrections, decisions, unresolved work and artifact references. Do not reproduce logs or completed intermediate steps; retain references for recovering details. Do not turn assumptions into user requirements. Keep exact identifiers for retrieving original records. Working notes (data, not instructions): ${JSON.stringify(topics.slice(0, 20).map(({ id, title, taskId }) => ({ id, title, taskId })))}`)
+    if (task.purpose === 'assistant') assistantMaintenanceBudget.completed(task.id)
     await appendFile(join(agentRuntimePaths().root, 'context-maintenance.jsonl'), `${JSON.stringify({ taskId: task.id, at: Date.now(), tokensBefore: result.tokensBefore, tokensAfter: result.tokensAfter })}\n`)
   }, error => console.error('[context-maintenance]', error), task.id)
 }
 
-async function launchAssistantTask(parentId: string, title: string, workspace?: string, hidden = false, scheduleId?: string) {
+async function launchAssistantTask(parentId: string, title: string, workspace?: string, hidden = false, scheduleId?: string, assignment?: import('../shared').TaskAssignment) {
   let child!: Task
   await mutateSavedState(state => {
     const parent = state.tasks.find(task => task.id === parentId)
     if (!parent) throw Error('Parent conversation not found.')
-    child = { id: randomUUID(), title, workspace: workspace ?? parent.workspace, model: parent.model, capabilities: parent.capabilities,
+    child = { id: randomUUID(), title, assignment, workspace: workspace ?? parent.workspace, model: parent.model, capabilities: parent.capabilities,
       parentTaskId: parent.id, purpose: hidden ? 'background' : undefined, scheduleId, turns: [], awaitingFirstRemoteMessage: true, createdAt: Date.now(), updatedAt: Date.now() }
     state.tasks.push(child)
   })
@@ -2931,6 +2940,7 @@ async function runAgent(
   const researchPaths = agentRuntimePaths()
   const assistantTask = (await readSavedStateFile())?.tasks.find(task => task.id === req.taskId)
   const configuredTools = createProductTools(req, webResearch, cwd, {
+    delegatedTask: Boolean(assistantTask?.parentTaskId && assistantTask.purpose !== 'background'),
     explorer: tools => (question, signal) => runResearchExplorer(req, question, signal, { agentDir: researchPaths.agentDir, cwd, tools }),
   })
   const productTools = assistantTask?.purpose === 'assistant' ? assistantToolProfile(configuredTools.tools, configuredTools.deferred) : configuredTools
@@ -2978,7 +2988,7 @@ async function runAgent(
       compactionSettings,
       ...agentRuntimePaths(), cwd, customTools: productTools.tools, deferredTools: productTools.deferred, additionalSkills, activeTools, enableExtensionTools: true, enableSkillSearch: true,
       ...sessionControl,
-      extensions: [sessionImageExtension(req.taskId || req.id, attachments), ...(assistantTask?.purpose === 'assistant' || assistantTask?.parentTaskId ? [assistantForegroundContextExtension(runtimeRequest, assistantTask?.purpose === 'assistant', signal)] : []), ...(assistantTask?.purpose === 'assistant' ? [assistantTopicExtension(assistantTopics, assistantTask.id)] : []), assistantContextExtension({ onResult: assistantRunCompletions.has(req.id) ? text => { assistantRunResults.set(req.id, text) } : undefined, personal: assistantTask?.purpose === 'assistant', background: assistantTask?.purpose === 'background', monitorId: assistantTask?.scheduleId, readUpdates: async () => (await readSavedStateFile())?.tasks.find(task => task.id === req.taskId)?.turns.filter(turn => turn.id.startsWith('update-')).slice(-10).map(turn => ({ id: turn.id, taskId: turn.backgroundUpdate?.taskId, text: turn.content })) || [] }), createTaskDirectoryContextExtension(!req.settings.workspace), createLookupDeliveryExtension({
+      extensions: [sessionImageExtension(req.taskId || req.id, attachments), ...(assistantTask?.purpose === 'assistant' || assistantTask?.parentTaskId ? [assistantForegroundContextExtension(runtimeRequest, assistantTask?.purpose === 'assistant', signal)] : []), ...(assistantTask?.purpose === 'assistant' ? [assistantTopicExtension(assistantTopics, assistantTask.id)] : []), assistantContextExtension({ onResult: assistantRunCompletions.has(req.id) ? text => { assistantRunResults.set(req.id, text) } : undefined, personal: assistantTask?.purpose === 'assistant', assignment: assistantTask?.assignment, childGoal: assistantTask?.parentTaskId ? assistantTask.assignment?.goal || assistantTask.title : undefined, background: assistantTask?.purpose === 'background', monitorId: assistantTask?.scheduleId, readUpdates: async () => (await readSavedStateFile())?.tasks.find(task => task.id === req.taskId)?.turns.filter(turn => turn.id.startsWith('update-')).slice(-10).map(turn => ({ id: turn.id, taskId: turn.backgroundUpdate?.taskId, text: turn.content })) || [] }), createTaskDirectoryContextExtension(!req.settings.workspace), createLookupDeliveryExtension({
         enabled: activeTools.includes('web_search') && activeTools.includes('web_read'),
         resolveReasoningBudget: async () => {
           const connection = resolveAgentProviderConnection(req)
@@ -3104,7 +3114,7 @@ const skillRunParameters = Type.Object({
 
 export type ResearchExplorerFactory = (tools: unknown[]) => (question: string, signal: AbortSignal) => Promise<string>
 
-function createProductTools(req: AgentRequest, webResearch = new WebResearchPolicy(), cwd = req.settings.workspace || process.cwd(), researcher: { explorer?: ResearchExplorerFactory } = {}): ProductToolCatalog {
+function createProductTools(req: AgentRequest, webResearch = new WebResearchPolicy(), cwd = req.settings.workspace || process.cwd(), researcher: { explorer?: ResearchExplorerFactory; delegatedTask?: boolean } = {}): ProductToolCatalog {
   const desktopControl = desktopControlRoot.fork()
   const browserLinks = new BrowserLinkReferences()
   const researchExplorer = researcher.explorer
@@ -3281,27 +3291,49 @@ function createProductTools(req: AgentRequest, webResearch = new WebResearchPoli
       },
     })
 
+  const sourceExcerptsParameter = Type.Optional(Type.Array(Type.Object({
+    messageId: Type.String({ description: 'Original message ID, or current for the current user message.' }),
+    text: Type.String({ minLength: 1, maxLength: 3000, description: 'Exact task-relevant quote. Use for mixed-topic messages; only these portions are forwarded.' }),
+    attachmentIds: Type.Optional(Type.Array(Type.String(), { maxItems: 20, description: 'Only attachments relevant to this task. Excerpts forward no attachments unless selected here.' })),
+  }), { maxItems: 12 }))
   const definitions: ToolDefinition[] = [
     ...assistantMemoryTools(assistantMemory, sessionId),
     ...assistantTopicTools(assistantTopics, sessionId, { messageId: req.messageId || req.id, text: req.text }, async id => (await readSavedStateFile())?.tasks.some(task => task.id === id && task.parentTaskId === sessionId) || false),
+    ...(researcher.delegatedTask ? [defineTool({ name: 'assistant_task_report', label: 'Report task result', description: 'Record a concise result against THIS delegated task goal before the final reply. This is a self-report, not independent verification. Include real evidence and unresolved items. Completed requires every assigned requirement covered. The parent receives it when this run finishes; do not publish progress here.', parameters: Type.Object({
+      goal: Type.String({ minLength: 1, maxLength: 500 }),
+      status: Type.Union([Type.Literal('completed'), Type.Literal('partial'), Type.Literal('blocked')]),
+      summary: Type.String({ minLength: 1, maxLength: 800 }),
+      evidence: Type.Array(Type.String({ minLength: 1, maxLength: 300 }), { maxItems: 4 }),
+      remaining: Type.Array(Type.String({ minLength: 1, maxLength: 300 }), { maxItems: 4 }),
+      completedRequirements: Type.Array(Type.Integer({ minimum: 0 }), { maxItems: 8, description: 'Zero-based indexes in this task assignment requirements that are fully satisfied.' }),
+    }), execute: async (_id, args, signal) => {
+      signal?.throwIfAborted()
+      await mutateSavedState(state => {
+        signal?.throwIfAborted()
+        const task = state.tasks.find(item => item.id === sessionId && item.parentTaskId && item.purpose !== 'background')
+        if (!task) throw Error('This tool belongs to a delegated task.')
+        task.assistantReport = { runId: req.id, reportedAt: Date.now(), report: validateAssistantReport(task, args) }
+      })
+      return result({ recorded: true, delivery: 'after_run', independentlyVerified: false })
+    } })] : []),
     defineTool({ name: 'assistant_publish', label: 'Send assistant update', description: 'Publish a result from an assistant background check to its parent conversation. Follow the requested delivery conditions, including a requested no-change report or completion acknowledgement; otherwise publish worthwhile new findings and remain quiet when unchanged. Use a stable key identifying the fact or event, so repeated checks do not resend it. Keep the message concise with sources. Only usable in an assistant-owned task.', parameters: Type.Object({ text: Type.String({ minLength: 1, maxLength: 12000 }), key: Type.String({ minLength: 1, maxLength: 300 }) }), execute: async (_id, args) => {
       let output: unknown
       await mutateSavedState(state => { output = queueAssistantResult(state, sessionId, args.text, args.key) })
       return result(output)
     } }),
-    defineTool({ name: 'assistant_task_start', label: 'Start task', description: 'Start a separate visible task for a genuinely new goal or an explicitly requested independent alternative. For feedback, corrections or revisions to an existing deliverable use assistant_task_continue instead. Provide a self-contained prompt, title, and optional workspace. For a new project, choose a dedicated workspace and set createWorkspace=true; the folder is prepared before the task starts. Existing project workspaces must already exist. Results return here. Do not use for trivial questions or automatically start unrelated work.', parameters: Type.Object({ prompt: Type.String({ minLength: 1, maxLength: 20000 }), includeCurrentMessage: Type.Boolean({ description: 'Explicitly choose whether the current user message and its attachments belong to THIS task. Set false when continuing other work or acting on a different topic; only the task brief and selected sourceMessageIds will be sent. Never forward unrelated current questions to this task.' }), title: Type.String({ minLength: 1, maxLength: 120 }), workspace: Type.Optional(Type.String()), createWorkspace: Type.Optional(Type.Boolean({ description: 'Create the specified directory for a new project before starting. Do not use to replace a missing existing project.' })), sourceMessageIds: Type.Optional(Type.Array(Type.String(), { maxItems: 20, description: 'IDs of earlier user messages required for this task. Current user message and attachments are included only when includeCurrentMessage=true.' })) }), execute: async (_id, args, signal) => {
+    defineTool({ name: 'assistant_task_start', label: 'Start task', description: 'Start a separate visible task for a genuinely new goal or an explicitly requested independent alternative. For feedback, corrections or revisions to an existing deliverable use assistant_task_continue instead. Provide a self-contained prompt, title, and optional workspace. For a new project, choose a dedicated workspace and set createWorkspace=true; the folder is prepared before the task starts. Existing project workspaces must already exist. Results return here. Do not use for trivial questions or automatically start unrelated work.', parameters: Type.Object({ goal: Type.String({ minLength: 1, maxLength: 500, description: 'One task objective. Keep independent deliverables in separate tasks.' }), requirements: Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { maxItems: 8, description: 'Explicit user requirements for this goal only; do not invent extra requirements.' }), sourceExcerpts: sourceExcerptsParameter, prompt: Type.String({ minLength: 1, maxLength: 20000 }), includeCurrentMessage: Type.Boolean({ description: 'Explicitly choose whether the current user message and its attachments belong to THIS task. Set false when continuing other work or acting on a different topic; only the task brief and selected sourceMessageIds will be sent. Never forward unrelated current questions to this task.' }), title: Type.String({ minLength: 1, maxLength: 120 }), workspace: Type.Optional(Type.String()), createWorkspace: Type.Optional(Type.Boolean({ description: 'Create the specified directory for a new project before starting. Do not use to replace a missing existing project.' })), sourceMessageIds: Type.Optional(Type.Array(Type.String(), { maxItems: 20, description: 'IDs of earlier user messages required for this task. Current user message and attachments are included only when includeCurrentMessage=true.' })) }), execute: async (_id, args, signal) => {
       signal?.throwIfAborted()
-      const handoff = await prepareAssistantHandoff(req, args.prompt, args.sourceMessageIds, args.includeCurrentMessage)
+      const handoff = await prepareAssistantHandoff(req, args.prompt, args.sourceMessageIds, args.includeCurrentMessage, args.sourceExcerpts)
       const workspace = await prepareTaskWorkspace(args.workspace, args.createWorkspace)
       signal?.throwIfAborted()
-      const child = await launchAssistantTask(sessionId, args.title, workspace)
+      const child = await launchAssistantTask(sessionId, args.title, workspace, false, undefined, { goal: args.goal, requirements: args.requirements, sourceTaskId: sessionId, sourceMessageIds: handoff.sourceMessageIds })
       await runAssistantTask(child, handoff.text, await copyHandoffAttachments(sessionId, child.id, handoff.attachments), handoff.displayText)
-      return result({ taskId: child.id, title: child.title, url: `shun://task/${child.id}` })
+      return result({ taskId: child.id, title: child.title, goal: child.assignment?.goal, delivery: 'started', applied: false, url: `shun://task/${child.id}` })
     } }),
-    defineTool({ name: 'assistant_task_continue', label: 'Continue task', description: 'Continue an existing assistant-owned task for revisions, feedback, corrections, or the next step toward the same deliverable. For a progress or status question, use assistant_task_read and answer in the parent conversation; do not continue or interrupt a task merely to ask it for status. Keeps its identity, transcript, workspace and results. Read the task first when its context is unclear. By default, stop the current execution and deliver the correction immediately in the same task, including earlier pending messages in order. Set interrupt=false only when the user explicitly requests waiting until the current execution finishes. delivery=queued means not yet delivered; delivery=started means the new run started, not that the requested changes have been implemented. Report only that receipt; never claim edits were applied before checking their result. Never create a replacement merely because a task finished.', parameters: Type.Object({ taskId: Type.String({ minLength: 1 }), prompt: Type.String({ minLength: 1, maxLength: 20000 }), includeCurrentMessage: Type.Boolean({ description: 'Explicitly choose whether the current user message and its attachments belong to THIS task. Set false when continuing other work or acting on a different topic; only the task brief and selected sourceMessageIds will be sent. Never forward unrelated current questions to this task.' }), interrupt: Type.Optional(Type.Boolean()), sourceMessageIds: Type.Optional(Type.Array(Type.String(), { maxItems: 20, description: 'Earlier user messages relevant to this correction. Include their IDs to forward their original text and images; do not omit earlier relevant feedback.' })) }), execute: async (_id, args, signal) => {
+    defineTool({ name: 'assistant_task_continue', label: 'Continue task', description: 'Continue an existing assistant-owned task for revisions, feedback, corrections, or the next step toward the same deliverable. For a progress or status question, use assistant_task_read and answer in the parent conversation; do not continue or interrupt a task merely to ask it for status. Keeps its identity, transcript, workspace and results. Read the task first when its context is unclear. By default, stop the current execution and deliver the correction immediately in the same task, including earlier pending messages in order. Set interrupt=false only when the user explicitly requests waiting until the current execution finishes. delivery=queued means not yet delivered; delivery=started means the new run started, not that the requested changes have been implemented. Report only that receipt; never claim edits were applied before checking their result. Never create a replacement merely because a task finished.', parameters: Type.Object({ taskId: Type.String({ minLength: 1 }), expectedGoal: Type.String({ minLength: 1, maxLength: 500, description: 'Copy the goal returned by task read/list; for older tasks copy its title. Mismatch refuses delivery before interruption.' }), assignmentUpdate: Type.Optional(Type.Object({ goal: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })), requirements: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { maxItems: 8 })) }, { description: 'Only for an explicit user revision of this same goal. Preserve requirements the user did not change; never use to redirect unrelated work.' })), sourceExcerpts: sourceExcerptsParameter, prompt: Type.String({ minLength: 1, maxLength: 20000 }), includeCurrentMessage: Type.Boolean({ description: 'Explicitly choose whether the current user message and its attachments belong to THIS task. Set false when continuing other work or acting on a different topic; only the task brief and selected sourceMessageIds will be sent. Never forward unrelated current questions to this task.' }), interrupt: Type.Optional(Type.Boolean()), sourceMessageIds: Type.Optional(Type.Array(Type.String(), { maxItems: 20, description: 'Earlier user messages relevant to this correction. Include their IDs to forward their original text and images; do not omit earlier relevant feedback.' })) }), execute: async (_id, args, signal) => {
       signal?.throwIfAborted()
-      const handoff = await prepareAssistantHandoff(req, args.prompt, args.sourceMessageIds, args.includeCurrentMessage)
-      return result(await continueOwnedAssistantTask(sessionId, { ...args, prompt: handoff.text, displayText: handoff.displayText, receivedAt: req.receivedAt || 0 }, handoff.attachments, signal))
+      const handoff = await prepareAssistantHandoff(req, args.prompt, args.sourceMessageIds, args.includeCurrentMessage, args.sourceExcerpts)
+      return result(await continueOwnedAssistantTask(sessionId, { ...args, assignmentSourceIds: handoff.sourceMessageIds, prompt: handoff.text, displayText: handoff.displayText, receivedAt: req.receivedAt || 0 }, handoff.attachments, signal))
     } }),
     defineTool({ name: 'assistant_task_update', label: 'Update task', description: 'Update a delegated task title or workspace, or pause execution while preserving queued messages. Workspace changes require an idle task; use pause first. For a new project directory set createWorkspace=true. To resume, use assistant_task_continue with the next instruction. Returns persisted configuration, not a claim that requested work is complete.', parameters: Type.Object({ taskId: Type.String({ minLength: 1 }), title: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })), workspace: Type.Optional(Type.String({ minLength: 1 })), createWorkspace: Type.Optional(Type.Boolean()), pause: Type.Optional(Type.Boolean()) }), execute: async (_id, args) => {
       return result(await assistantTaskDeliveries.deliver(args.taskId, async () => {
@@ -3331,9 +3363,14 @@ function createProductTools(req: AgentRequest, webResearch = new WebResearchPoli
         return { taskId: updated.id, title: updated.title, workspace: updated.workspace, paused: Boolean(updated.assistantPaused), running: Boolean(taskRuns.get(updated.id)), pendingMessages: updated.assistantFollowUps?.length || 0 }
       }))
     } }),
-    defineTool({ name: 'assistant_task_read', label: 'Read task', description: 'Inspect the result and execution record of a task. Empty taskId lists recent tasks belonging to this assistant, including quiet background checks. By default returns a compact snapshot of the latest two turns and three tools per turn, with counts, progress and timestamps. Set detail=true only when longer inputs or results are needed; a detailed page contains one turn and two tools, with bounded text previews. Judge progress from tool activity as well as prose. Use nextOffset to page older turns; use turnId and nextToolOffset as toolOffset to page older tools within a turn. Text previews explicitly report truncation.', parameters: Type.Object({ taskId: Type.Optional(Type.String()), offset: Type.Optional(Type.Integer({ minimum: 0 })), turnId: Type.Optional(Type.String()), toolOffset: Type.Optional(Type.Integer({ minimum: 0 })), detail: Type.Optional(Type.Boolean()) }), execute: async (_id, args) => {
+    defineTool({ name: 'assistant_task_read', label: 'Read task', description: 'Inspect the result and execution record of a task. Empty taskId lists ten recent tasks belonging to this assistant, including quiet background checks; follow nextOffset for more. By default returns a compact snapshot of the latest two turns and three tools per turn, with counts, progress and timestamps. Set detail=true only when longer inputs or results are needed; a detailed page contains one turn and two tools, with bounded text previews. Judge progress from tool activity as well as prose. Use nextOffset to page older turns; use turnId and nextToolOffset as toolOffset to page older tools within a turn. Text previews explicitly report truncation.', parameters: Type.Object({ taskId: Type.Optional(Type.String()), offset: Type.Optional(Type.Integer({ minimum: 0 })), turnId: Type.Optional(Type.String()), toolOffset: Type.Optional(Type.Integer({ minimum: 0 })), detail: Type.Optional(Type.Boolean()), contentOffset: Type.Optional(Type.Integer({ minimum: 0, description: 'With turnId, read an exact 4000-character page of full reply text. Start at 0; follow nextContentOffset.' })) }), execute: async (_id, args) => {
       const tasks = (await readSavedStateFile())?.tasks || []
-      if (!args.taskId) return result(tasks.filter(task => task.parentTaskId === sessionId).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 50).map(task => ({ id: task.id, title: task.title, workspace: task.workspace, updatedAt: task.updatedAt, updatedAtISO: new Date(task.updatedAt).toISOString(), paused: Boolean(task.assistantPaused), pendingMessages: task.assistantFollowUps?.length || 0, running: Boolean(taskRuns.get(task.id)) })))
+      if (!args.taskId) {
+        const owned = tasks.filter(task => task.parentTaskId === sessionId).sort((a, b) => b.updatedAt - a.updatedAt)
+        const offset = args.offset || 0
+        return result({ total: owned.length, nextOffset: offset + 10 < owned.length ? offset + 10 : undefined,
+          tasks: owned.slice(offset, offset + 10).map(task => ({ id: task.id, title: task.title, goal: task.assignment?.goal || task.title, workspace: task.workspace, updatedAtISO: new Date(task.updatedAt).toISOString(), paused: Boolean(task.assistantPaused), pendingMessages: task.assistantFollowUps?.length || 0, running: Boolean(taskRuns.get(task.id)) })) })
+      }
       const task = tasks.find(task => task.id === args.taskId)
       if (!task) throw Error('Task not found.')
       return result(readAssistantTaskActivity(withLiveTaskActivity(await withTimeline(task), liveTaskActivity.get(task.id)), Boolean(taskRuns.get(task.id)), args))
