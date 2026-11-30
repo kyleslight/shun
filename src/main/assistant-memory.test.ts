@@ -104,3 +104,20 @@ test('memory pages filter monitoring records before limiting and can reach beyon
     assert.equal((await store.list()).length, 100)
   } finally { await rm(dir, { recursive: true, force: true }) }
 })
+
+
+test('long child reports have bounded context excerpts and recoverable task references', async () => {
+  const { assistantContextExtension } = await import('./assistant-memory.ts')
+  let hook: any
+  const text = 'Outcome: done. ' + 'detail '.repeat(5000) + 'Blocker: awaiting approval.'
+  const reports = Array.from({ length: 10 }, (_, i) => ({ id: `result-${i}`, taskId: `task-${i}`, text }))
+  await assistantContextExtension({ personal: true, readUpdates: async () => reports })({ on: (_event: string, handler: unknown) => { hook = handler } } as any)
+  const result = await hook({ systemPrompt: 'Base' }, { sessionManager: { getEntries: () => [] } })
+  assert.ok(result.message.content.length < 8500)
+  assert.match(result.message.content, /Outcome: done/)
+  assert.match(result.message.content, /Blocker: awaiting approval/)
+  assert.match(result.message.content, /middle omitted/)
+  assert.match(result.message.content, /task-9/)
+  assert.equal(reports[0].text, text)
+  assert.equal(result.message.details.ids.length, 10)
+})

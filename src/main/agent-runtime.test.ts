@@ -1711,7 +1711,7 @@ test('a large incoming message uses the physical reply budget, independently of 
     await runAgentSession(policy.request, new AbortController().signal, () => {}, { agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [], compactionSettings: policy.compactionSettings })
     const sent = server.bodies[0]
     assert.ok((sent.max_tokens ?? sent.max_completion_tokens) > 1, 'a soft working-set target must not turn the response into a one-token request')
-    assert.equal(policy.request.settings.contextWindow - policy.compactionSettings!.reserveTokens, 57_344)
+    assert.equal(policy.request.settings.contextWindow - policy.compactionSettings!.reserveTokens, 21_504)
   } finally { await server.close() }
 })
 
@@ -1720,12 +1720,13 @@ for (const personal of [true, false]) test(`${personal ? 'Personal' : 'Child'} a
   const server = await withServer((body, res) => {
     const chunks = textResponse(body.model, 'Answer finished.')
     const final = chunks.find(chunk => 'usage' in chunk)!
-    if ('usage' in final) final.usage = { prompt_tokens: 60000, completion_tokens: 2, total_tokens: 60002 }
+    const tokens = personal ? 30000 : 60000
+    if ('usage' in final) final.usage = { prompt_tokens: tokens, completion_tokens: 2, total_tokens: tokens + 2 }
     sse(res, chunks)
   })
   const root = await mkdtemp(join(tmpdir(), 'shun-answer-settled-'))
   const request: AgentRequest = { id: crypto.randomUUID(), taskId: crypto.randomUUID(), text: 'First question', history: [], settings: { ...settings(server.endpoint), contextWindow: 524288 } }
-  const policy = assistantContextPolicy(request, 'assistant')
+  const policy = assistantContextPolicy(request, personal ? 'assistant' : undefined, !personal)
   const common = { agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [], compactionSettings: { ...policy.compactionSettings!, keepRecentTokens: 1 } }
   try {
     for (const text of ['First question', 'Queued next question']) {

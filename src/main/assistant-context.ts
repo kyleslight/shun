@@ -1,3 +1,4 @@
+import { estimateContextBreakdown } from './agent-runtime.ts'
 import type { AgentRequest } from '../shared.ts'
 
 /** Keep the working set small without misrepresenting the deployment's physical
@@ -7,14 +8,15 @@ import type { AgentRequest } from '../shared.ts'
 export function assistantContextPolicy(request: AgentRequest, purpose?: string, child = false) {
   if (purpose !== 'assistant' && !child) return { request, compactionSettings: undefined, workingSetTokens: undefined }
   const physicalWindow = request.settings.contextWindow
-  const workingSetTokens = Math.min(physicalWindow, 65_536)
+  const personal = purpose === 'assistant'
+  const workingSetTokens = Math.min(physicalWindow, personal ? 24_576 : 65_536)
   const headroom = Math.min(8_192, Math.floor(workingSetTokens / 8))
   return {
     request,
     workingSetTokens,
     compactionSettings: {
       reserveTokens: physicalWindow - workingSetTokens + headroom,
-      keepRecentTokens: Math.min(12_288, Math.floor(workingSetTokens / 4)),
+      keepRecentTokens: Math.min(personal ? 8_192 : 12_288, Math.floor(physicalWindow / 4), Math.floor(workingSetTokens / (personal ? 2 : 4))),
     },
   }
 }
@@ -30,20 +32,24 @@ export function assistantForegroundContextExtension(request: AgentRequest, defer
       const last = [...event.messages].reverse().find(message => message.role === 'assistant')
       completedAnswer = last?.role === 'assistant' && last.stopReason === 'stop'
     })
-    api.on('session_before_compact', event => {
+    api.on('session_before_compact', (event, context) => {
       // Cancellation may arrive before post-run maintenance has started.
       if (signal?.aborted) return { cancel: true }
       // Selection of retained entries is already complete. Bound only the
       // summarizer output budget, not the physical-window trigger or transcript.
-      if (event.preparation.settings) event.preparation.settings = { ...event.preparation.settings, reserveTokens: Math.min(event.preparation.settings.reserveTokens, 8192) }
+      if (event.preparation.settings) event.preparation.settings = { ...event.preparation.settings, reserveTokens: Math.min(event.preparation.settings.reserveTokens, deferThreshold ? 4096 : 8192) }
       if (event.reason === 'manual' || event.willRetry) return
       if (completedAnswer) return { cancel: true }
       // A queued next message must not pay for a soft working-set threshold.
       // Deferral must remain bounded even when idle maintenance is starved.
-      // Beyond twice the configured working set, compact before another request.
+      // The personal burst ceiling is 32K of dynamic context; child sessions retain their own budget.
       const reserve = Math.max(8192, request.settings.maxTokens || 0) + 8192 + request.text.length
-      const workingSet = assistantContextPolicy(request, 'assistant').workingSetTokens!
-      const deferralLimit = Math.min(request.settings.contextWindow - reserve, workingSet * 2)
+      const workingSet = assistantContextPolicy(request, deferThreshold ? 'assistant' : undefined, !deferThreshold).workingSetTokens!
+      const active = new Set(api.getActiveTools?.() || [])
+      const breakdown = deferThreshold ? estimateContextBreakdown(Number.MAX_SAFE_INTEGER, context?.getSystemPrompt?.() || '',
+        (api.getAllTools?.() || []).filter(tool => active.has(tool.name))) : undefined
+      const fixedTokens = breakdown ? breakdown.systemTokens + breakdown.toolTokens + breakdown.mcpTokens : 0
+      const deferralLimit = Math.min(request.settings.contextWindow - reserve, fixedTokens + (deferThreshold ? 32_768 : workingSet * 2))
       if ((deferThreshold || !started) && event.reason === 'threshold' && event.preparation.tokensBefore < deferralLimit) return { cancel: true }
     })
   }

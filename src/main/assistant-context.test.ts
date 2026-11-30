@@ -9,8 +9,8 @@ test('personal working-set configuration neither changes other tasks nor increas
   assert.equal(assistantContextPolicy(request, 'background').request, request)
   const personal = assistantContextPolicy(request, 'assistant')
   assert.equal(personal.request.settings.contextWindow, 524_288)
-  assert.equal(personal.workingSetTokens, 65_536)
-  assert.equal(personal.request.settings.contextWindow - personal.compactionSettings!.reserveTokens, 57_344)
+  assert.equal(personal.workingSetTokens, 24_576)
+  assert.equal(personal.request.settings.contextWindow - personal.compactionSettings!.reserveTokens, 21_504)
   assert.equal(request.settings.contextWindow, 524_288)
   assert.equal(personal.request.history, request.history)
   const small = assistantContextPolicy({ ...request, settings: { ...request.settings, contextWindow: 8_192 } }, 'assistant')
@@ -22,7 +22,7 @@ test('personal working-set configuration neither changes other tasks nor increas
 test('foreground defers optional compaction but preserves manual and capacity recovery', async () => {
   const hooks: Record<string, (event: any) => any> = {}
   assistantForegroundContextExtension({ text: 'Next question', settings: { contextWindow: 524288, maxTokens: 32768 } } as AgentRequest)({ on: (name: string, handler: any) => { hooks[name] = handler } } as any)
-  const event = { reason: 'threshold', willRetry: false, preparation: { tokensBefore: 60000 } }
+  const event = { reason: 'threshold', willRetry: false, preparation: { tokensBefore: 30000 } }
   assert.deepEqual(hooks.session_before_compact(event), { cancel: true })
   assert.equal(hooks.session_before_compact({ ...event, preparation: { tokensBefore: 510000 } }), undefined)
   assert.equal(hooks.session_before_compact({ ...event, reason: 'overflow', willRetry: true }), undefined)
@@ -78,5 +78,18 @@ test('foreground cannot defer a growing history indefinitely when idle maintenan
   for (const tokensBefore of [131072, 254060, 263205]) {
     assert.equal(hooks.session_before_compact({ reason: 'threshold', preparation: { tokensBefore } }), undefined)
   }
-  assert.deepEqual(hooks.session_before_compact({ reason: 'threshold', preparation: { tokensBefore: 60000 } }), { cancel: true })
+  assert.deepEqual(hooks.session_before_compact({ reason: 'threshold', preparation: { tokensBefore: 30000 } }), { cancel: true })
+})
+
+
+test('personal burst budget excludes active fixed instructions and tool schemas', () => {
+  const hooks: Record<string, (event: any, context?: any) => any> = {}
+  assistantForegroundContextExtension({ text: '', settings: { contextWindow: 524288 } } as AgentRequest)({
+    on: (name: string, handler: any) => { hooks[name] = handler },
+    getActiveTools: () => ['search'],
+    getAllTools: () => [{ name: 'search', description: 'x'.repeat(16000), parameters: {} }],
+  } as any)
+  const context = { getSystemPrompt: () => 'x'.repeat(16000) }
+  assert.deepEqual(hooks.session_before_compact({ reason: 'threshold', preparation: { tokensBefore: 39000 } }, context), { cancel: true })
+  assert.equal(hooks.session_before_compact({ reason: 'threshold', preparation: { tokensBefore: 42000 } }, context), undefined)
 })
