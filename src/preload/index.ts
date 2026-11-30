@@ -104,6 +104,7 @@ const api: ShunApi & LocalPathApi & RemoteWorkspaceApi & RemoteFileApi & Workspa
   pathForFile: file => webUtils.getPathForFile(file),
   models: (endpoint: string, apiKey?: string, providerApi?: ProviderApi) => ipcRenderer.invoke('models:list', endpoint, apiKey, providerApi),
   modelsDetailed: (endpoint: string, apiKey?: string, providerApi?: ProviderApi) => ipcRenderer.invoke('models:details', endpoint, apiKey, providerApi),
+  subscriptionModels: () => ipcRenderer.invoke('subscription:models'),
   subscriptionStatus: () => ipcRenderer.invoke('subscription:status'),
   subscriptionLogin: () => ipcRenderer.invoke('subscription:login'),
   subscriptionLogout: () => ipcRenderer.invoke('subscription:logout'),

@@ -110,14 +110,13 @@
 .subscription-heading{display:flex;align-items:center;gap:9px;min-height:28px}
 .subscription-heading b{display:block;font-size:11px;font-weight:600}
 .subscription-heading small{display:block;margin-top:2px;color:var(--text-4);font-size:9px}
-.subscription-content{margin:8px 0 0 39px;display:flex;flex-wrap:wrap;align-items:center;gap:7px}
+.subscription-content{--subscription-control-height:28px;--subscription-control-font-size:10px;margin:8px 0 0 39px;display:flex;flex-wrap:wrap;align-items:center;gap:7px}
 .subscription-content p{flex-basis:100%;margin:0;color:var(--text-3);font-size:10px;line-height:1.5}
-.subscription-content button{height:28px;margin:0;padding:0 10px;border:1px solid var(--border-1);border-radius:7px;background:transparent;color:var(--text-2);font:inherit;font-size:10px;cursor:pointer}
+.subscription-content button{height:var(--subscription-control-height);margin:0;padding:0 10px;border:1px solid var(--border-1);border-radius:7px;background:transparent;color:var(--text-2);font:inherit;font-size:var(--subscription-control-font-size);cursor:pointer}
 .subscription-content button:hover{background:color-mix(in srgb,var(--text-1) 5%,transparent);color:var(--text-1)}
 .subscription-content button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .subscription-content button:disabled{opacity:.45;cursor:default}
-.subscription-content code{margin-right:8px;font-size:13px;letter-spacing:.08em;color:var(--text-1);user-select:all}
-
-.subscription-code{flex-basis:100%;display:flex;align-items:center;justify-content:space-between;gap:12px;max-width:280px;padding:6px 8px 6px 12px;border:1px solid var(--border-1);border-radius:8px;background:color-mix(in srgb,var(--surface-1) 74%,transparent)}
-.subscription-code code{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:14px;font-weight:500;letter-spacing:.12em;line-height:28px}
-.subscription-code button{height:26px;border-color:transparent;font-size:9.5px}
+/* Code and actions share the same outer height and text size. */
+.subscription-code{flex:0 1 200px;min-width:160px;height:var(--subscription-control-height);display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 8px 0 10px;border:1px solid var(--border-1);border-radius:7px;background:color-mix(in srgb,var(--surface-1) 74%,transparent)}
+.subscription-code code{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--subscription-control-font-size);font-weight:500;letter-spacing:.06em;line-height:1;white-space:nowrap;color:var(--text-1);user-select:all}
+.subscription-code button{height:100%;padding:0 4px;border:0;border-radius:0;font-size:var(--subscription-control-font-size)}

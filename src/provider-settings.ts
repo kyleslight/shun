@@ -44,3 +44,19 @@ export function modelLimits(settings: ProviderSettings, providerId: string, mode
   const maxTokens = Math.min(contextWindow, model?.maxOutputTokens || settings.maxTokens || 8192)
   return { contextWindow, maxTokens }
 }
+
+/** Refresh catalog metadata without selecting a different connection or model. */
+export function mergeSubscriptionCatalog<T extends ProviderSettings>(settings: T, catalog: import('./shared.ts').Provider): T {
+  const previous = settings.providers.find(provider => provider.id === catalog.id && provider.authMode === 'subscription')
+  if (!previous) return settings
+  const models = catalog.models?.map(model => ({ ...model, enabled: previous.models?.find(old => old.id === model.id)?.enabled }))
+  if (same(previous.models, models)) return settings
+  const next = { ...settings, providers: settings.providers.map(provider => provider.id === catalog.id ? { ...provider, models, contextWindow: catalog.contextWindow } : provider) }
+  const selected = models?.find(model => model.id === settings.model)
+  const old = previous.models?.find(model => model.id === settings.model)
+  if (settings.providerId === catalog.id && selected) {
+    next.contextWindow = settings.contextWindow === old?.contextWindow ? selected.contextWindow : Math.min(settings.contextWindow, selected.contextWindow)
+    next.maxTokens = settings.maxTokens === old?.maxOutputTokens ? selected.maxOutputTokens : Math.min(settings.maxTokens, selected.maxOutputTokens)
+  }
+  return next
+}

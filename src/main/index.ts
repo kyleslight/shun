@@ -1080,7 +1080,7 @@ app.whenReady().then(async () => {
   const subscriptionSecrets = safeStorage.isEncryptionAvailable()
     ? new EncryptedFilePluginSecretStore(join(app.getPath('userData'), 'model-subscriptions.json'), value => safeStorage.encryptString(value), value => safeStorage.decryptString(value))
     : new MemoryPluginSecretStore()
-  configureModelSubscription(new ModelSubscriptionService(new SubscriptionCredentialStore(subscriptionSecrets), url => shell.openExternal(url)))
+  configureModelSubscription(new ModelSubscriptionService(new SubscriptionCredentialStore(subscriptionSecrets), url => shell.openExternal(url), undefined, { fetcher: productFetch(), cacheFile: join(app.getPath('userData'), 'subscription-models.json') }))
   publisherIdentity = new PublisherIdentityStore(secretStore, productFetch(), process.env.SHUN_REGISTRY_URL || defaultMarketplaceUrl)
   registerPublisherIpc()
   figmaRest = new FigmaRestService(secretStore, productFetch())
@@ -1862,6 +1862,7 @@ ipcMain.handle('models:details', async (_, endpoint: string, apiKey?: string, ap
     return []
   }
 })
+ipcMain.handle('subscription:models', () => modelSubscription().refreshModels(true))
 ipcMain.handle('subscription:status', () => modelSubscription().status())
 ipcMain.handle('subscription:login', () => modelSubscription().start())
 ipcMain.handle('subscription:logout', () => modelSubscription().logout())

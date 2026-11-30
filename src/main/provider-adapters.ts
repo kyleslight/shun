@@ -1,7 +1,7 @@
 import type { Provider as ModelProvider } from '@earendil-works/pi-ai'
 import type { Provider, Settings } from '../shared.ts'
 
-type Adapter = (provider: Provider, settings: Settings) => ModelProvider
+type Adapter = (provider: Provider, settings: Settings) => ModelProvider | Promise<ModelProvider>
 const adapters = new Map<string, Adapter>()
 /** Product authentication adapters register at the existing provider boundary. */
 export function registerProviderAdapter(authMode: string, adapter: Adapter) { adapters.set(authMode, adapter) }

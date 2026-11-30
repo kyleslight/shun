@@ -694,7 +694,7 @@ export async function createModelRuntime(req: AgentRequest) {
   const selected = req.settings.providers.find(provider => provider.id === req.settings.providerId)
   const selectedModel = selected?.models?.find(model => model.id === req.settings.model)
   const id = providerId(req)
-  const adapter = configuredProviderAdapter(selected, req.settings)
+  const adapter = await configuredProviderAdapter(selected, req.settings)
   if (adapter) {
     runtime.registerNativeProvider(adapter)
     return runtime

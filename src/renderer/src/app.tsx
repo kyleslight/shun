@@ -7,7 +7,7 @@ import { AssistantMark } from './assistant-mark';
 import { HostConversations, mergeHostConversations } from './host-conversations';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { isComposingEnter } from "./ime";
-import { mergeProviderSettings, providerSettings, type ProviderSettings } from '../../provider-settings';
+import { mergeSubscriptionCatalog, mergeProviderSettings, providerSettings, type ProviderSettings } from '../../provider-settings';
 import { conversationImages } from "./attachment-gallery";
 import { TaskActions } from "./task-actions";
 import { pluginOrigin, pluginOriginLabel } from "../../plugin-origin";
@@ -1152,6 +1152,23 @@ export function App() {
       finally { pending = false; }
     };
     const timer = setInterval(() => void refresh(), 1000);
+    window.addEventListener('focus', refresh);
+    return () => { live = false; clearInterval(timer); window.removeEventListener('focus', refresh); };
+  }, [hydrated]);
+  useEffect(() => {
+    if (!hydrated) return;
+    let live = true, pending = false;
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const status = await window.shun.subscriptionStatus();
+        if (live && status.status === 'connected' && status.provider) setSettings(current => mergeSubscriptionCatalog(current, status.provider!));
+      } catch { /* Keep the last successful model list while offline. */ }
+      finally { pending = false; }
+    };
+    void refresh();
+    const timer = setInterval(() => void refresh(), 60000);
     window.addEventListener('focus', refresh);
     return () => { live = false; clearInterval(timer); window.removeEventListener('focus', refresh); };
   }, [hydrated]);
@@ -9049,6 +9066,12 @@ function SettingsPage({
     if (catalogRefreshing) return;
     setCatalogRefreshing(true);
     try {
+      if (active?.authMode === 'subscription') {
+        const provider = await window.shun.subscriptionModels();
+        update(current => mergeSubscriptionCatalog(current, provider));
+        notify({ tone: 'success', title: t('Model catalog refreshed', '模型目录已刷新'), message: t(`${provider.models?.length || 0} subscription models`, `${provider.models?.length || 0} 个订阅模型`) });
+        return;
+      }
       const next = await window.shun.providerCatalog(true);
       setCatalog(next);
       const source = next.providers.find((provider) =>
