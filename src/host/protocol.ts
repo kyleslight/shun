@@ -1,3 +1,4 @@
+import { applyProjectedAgentEvent } from '../task-event-recovery.ts'
 import type { AgentEvent, AttachmentRef, Provider, Settings, TaskEventEnvelope, ToolEvent, Turn } from '../shared.ts'
 import { productToolPresentation, shellCommand } from '../tool-presentation.ts'
 
@@ -37,7 +38,7 @@ export function applyHostEvent(turns: Turn[], envelope: TaskEventEnvelope): void
   const payload = envelope.payload
   if (payload.type === 'request') {
     turns.push({ id: payload.messageId || payload.runId, role: 'user', content: payload.text, attachments: payload.attachments })
-    turns.push({ id: payload.runId, role: 'assistant', content: '', startedAt: envelope.at, tools: [] })
+    if (!payload.delivery) turns.push({ id: payload.runId, role: 'assistant', content: '', startedAt: envelope.at, tools: [] })
     return
   }
   if (payload.type !== 'agent') return
@@ -47,20 +48,7 @@ export function applyHostEvent(turns: Turn[], envelope: TaskEventEnvelope): void
 }
 
 function applyHostAgentEvent(turn: Turn, event: AgentEvent, at: number) {
-  if (event.type === 'delta') turn.content += event.text || ''
-  if (event.type === 'phase') turn.phase = event.text
-  if (event.type === 'context') turn.contextUsage = event.context
-  if (event.type === 'tool' && event.tool) {
-    const tools = turn.tools ||= []
-    const index = tools.findIndex(item => item.id === event.tool!.id)
-    if (index < 0) tools.push(event.tool)
-    else tools[index] = event.tool
-  }
-  if (event.type === 'error') { turn.error = true; turn.content += `\n${event.text || 'The task failed.'}` }
-  if (['done', 'error', 'cancelled'].includes(event.type)) {
-    turn.completedAt = at
-    turn.phase = event.type === 'cancelled' ? 'Stopped' : ''
-  }
+  Object.assign(turn, applyProjectedAgentEvent(turn, event, at))
 }
 
 export function attachmentLabel(item: AttachmentRef) {

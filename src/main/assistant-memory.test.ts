@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AssistantMemoryStore } from './assistant-memory.ts'
+import { personalWorkAllocationPolicy } from './assistant-work-allocation.ts'
 
 test('memory survives restart with provenance, supports scoped retrieval, replacement and forgetting', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'shun-memory-'))
@@ -49,14 +50,13 @@ test('assistant behavior is scoped to the configured personal session', async ()
   assert.equal(await hook({ systemPrompt: 'Ordinary task' }, context), undefined)
   await assistantContextExtension({ personal: true, readUpdates: async () => [] })(register)
   const personal = await hook({ systemPrompt: 'Base' }, context)
-  assert.match(personal.systemPrompt, /assistant_task_start BEFORE/)
+  assert.ok(personal.systemPrompt.includes(personalWorkAllocationPolicy))
   assert.match(personal.systemPrompt, /assistant_task_continue with the same taskId/)
-  assert.match(personal.systemPrompt, /genuinely independent/)
   assert.match(personal.systemPrompt, /Results return automatically/)
   await assistantContextExtension({ personal: false, background: true, readUpdates: async () => [] })(register)
   const background = await hook({ systemPrompt: 'Base' }, context)
   assert.match(background.systemPrompt, /assistant_publish/)
-  assert.doesNotMatch(background.systemPrompt, /assistant_task_start BEFORE/)
+  assert.ok(!background.systemPrompt.includes(personalWorkAllocationPolicy))
 })
 
  test('monitor checkpoints keep a stable scope across independent runs', async () => {
@@ -106,17 +106,18 @@ test('memory pages filter monitoring records before limiting and can reach beyon
 })
 
 
-test('long child reports have bounded context excerpts and recoverable task references', async () => {
+test('delivered child reports preserve middle evidence and task references', async () => {
   const { assistantContextExtension } = await import('./assistant-memory.ts')
   let hook: any
   const text = 'Outcome: done. ' + 'detail '.repeat(5000) + 'Blocker: awaiting approval.'
   const reports = Array.from({ length: 10 }, (_, i) => ({ id: `result-${i}`, taskId: `task-${i}`, text }))
   await assistantContextExtension({ personal: true, readUpdates: async () => reports })({ on: (_event: string, handler: unknown) => { hook = handler } } as any)
   const result = await hook({ systemPrompt: 'Base' }, { sessionManager: { getEntries: () => [] } })
-  assert.ok(result.message.content.length < 8500)
+  const delivered = JSON.parse(result.message.content.split('\n').slice(1).join('\n'))
+  assert.equal(delivered[0].text, text)
   assert.match(result.message.content, /Outcome: done/)
   assert.match(result.message.content, /Blocker: awaiting approval/)
-  assert.match(result.message.content, /middle omitted/)
+  assert.doesNotMatch(result.message.content, /middle omitted/)
   assert.match(result.message.content, /task-9/)
   assert.equal(reports[0].text, text)
   assert.equal(result.message.details.ids.length, 10)
@@ -133,4 +134,26 @@ test('child instructions carry its persisted goal and require an evidenced repor
   assert.match(result.systemPrompt, /assistant_task_report/)
   assert.match(result.systemPrompt, /report partial or blocked/)
   assert.match(result.systemPrompt, /reference to another project is context/)
+})
+
+test('memory tool pages retain complete facts without injecting the whole store', async () => {
+  const { assistantMemoryTools } = await import('./assistant-memory.ts')
+  const dir = await mkdtemp(join(tmpdir(), 'shun-memory-tool-'))
+  try {
+    const path = join(dir, 'memory.json')
+    const items = Array.from({ length: 11 }, (_, i) => ({ id: String(i), text: 'fact '.repeat(300), scope: 'personal', sourceTaskId: 'a', updatedAt: 20 - i }))
+    await writeFile(path, JSON.stringify(items))
+    const tool = assistantMemoryTools(new AssistantMemoryStore(path), 'a')[0]
+    let offset: number | undefined = 0
+    const ids: string[] = []
+    do {
+      const result = await tool.execute('read', { offset }, undefined as any, undefined as any, {} as any)
+      const page = JSON.parse((result.content[0] as any).text)
+      assert.ok(page.memories.length <= 4)
+      assert.ok(page.memories.every((item: any) => item.text === items[0].text))
+      ids.push(...page.memories.map((item: any) => item.id))
+      offset = page.nextOffset
+    } while (offset !== undefined)
+    assert.deepEqual(ids, items.map(item => item.id))
+  } finally { await rm(dir, { recursive: true, force: true }) }
 })

@@ -112,7 +112,8 @@ if (signingIdentity && !notarizationReady) {
   warn(message)
 }
 
-const buildStamp = readBuildStamp()
+// Local builds include uncommitted working-tree changes; a commit-only stamp cannot certify them.
+const buildStamp = buildOnly ? null : readBuildStamp()
 // The commit the artifacts would be built from. Nothing changes HEAD between here and the version
 // commit, so a stamp that names this commit describes the files this run would produce.
 const headCommit = capture("git", ["rev-parse", "HEAD"])

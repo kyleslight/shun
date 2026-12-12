@@ -50,6 +50,10 @@ function readProductToolPresentation(tool: Pick<ToolEvent, 'name' | 'input' | 'o
   const skill = tool.name === 'read' ? skillInstructionName(input.path) : ''
   if (skill) return skillPresentation(failed ? 'Skill instructions read failed' : 'Read Skill instructions', `${skill} · instructions`)
   switch (tool.name) {
+    case 'history_read_result': return {
+      title: failed ? 'Original result read failed' : tool.state === 'running' ? 'Reading original result' : 'Read original result',
+      detail: 'This conversation', kind: 'web',
+    }
     case 'web_history_read': return {
       title: failed ? 'Earlier source read failed' : tool.state === 'running' ? 'Reading earlier source' : 'Read earlier source',
       detail: 'This conversation', kind: 'web',

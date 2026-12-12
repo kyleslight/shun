@@ -394,12 +394,12 @@ export function applyRequestedTaskTurn(tasks: Task[], envelope: TaskEventEnvelop
   const request = envelope.payload
   if (request.type !== 'request') return tasks
   return tasks.map(task => {
-    if (task.id !== envelope.taskId || task.turns.some(turn => turn.id === request.runId)) return task
+    if (task.id !== envelope.taskId || (!request.delivery && task.turns.some(turn => turn.id === request.runId))) return task
     const userId = request.messageId || `${request.runId}-user`
     const turns: Turn[] = task.turns.some(turn => turn.id === userId) ? [...task.turns] : [
       ...task.turns, { id: userId, role: 'user', content: request.text, attachments: request.attachments },
     ]
-    turns.push({ id: request.runId, role: 'assistant', content: '', phase: 'Thinking', startedAt: envelope.at, lastActivityAt: envelope.at, lastProgressAt: envelope.at })
+    if (!request.delivery) turns.push({ id: request.runId, role: 'assistant', content: '', phase: 'Thinking', startedAt: envelope.at, lastActivityAt: envelope.at, lastProgressAt: envelope.at })
     return { ...task, updatedAt: Math.max(task.updatedAt, envelope.at), turns }
   })
 }

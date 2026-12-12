@@ -34,6 +34,32 @@ shun tasks                 # List conversations
 shun run "Explain this project" --workspace .
 ```
 
+For scripts and other agents, use explicit task IDs:
+
+```sh
+shun send --task <id> "Use this correction" --json
+shun send --task <id> --queue "Then verify the result" --json
+shun interrupt --task <id> "Stop that approach and use this one" --json
+shun stop --task <id>
+shun continue --task <id> --wait
+shun watch --task <id>
+shun status --task <id> --json
+```
+
+`send` returns immediately with a receipt. In an active conversation it queues
+steering at the next model turn; it does not abort a running tool. `--queue`
+waits until current work finishes. `interrupt` stops the active execution before
+starting the correction in the same conversation. `run` waits and streams output;
+`--wait` adds this behavior to `send`, `continue`, and `interrupt`.
+Use `--message-file <path>` for multiline text and `--json` for machine-readable
+receipts and streamed events. A queued receipt means accepted, not applied.
+Stopping a run cancels any queued messages it has not consumed; resend those
+messages when continuing. Ctrl+C in `run` or `watch` detaches the observer;
+`stop` explicitly stops the task.
+
+In the interactive terminal, sending while a task runs steers it. `/queue text`,
+`/interrupt text`, `/stop`, and `/continue [text]` provide the same controls.
+
 On first use, follow the prompts to connect a provider and choose a model.
 Existing local Shun provider settings are reused. Type `/` to open the command
 menu. `/connect` adds a connection, `/providers` manages connections, and `/model`
@@ -141,3 +167,25 @@ restart, use `shun service stop` after its tasks finish. There is currently no
 - [Issues and feedback](https://github.com/kyleslight/shun/issues)
 
 MIT licensed.
+
+For a queued input, use the returned `messageId` to check consumption:
+
+```sh
+shun status --task <task-id> --message-id <message-id> --json
+```
+
+`queued` means accepted, `consumed` means it entered the running session, and
+`not-consumed` means the run explicitly reported that it ended before consuming it.
+`unconfirmed` means an older host or interrupted service provided no consumption
+record; it must not be interpreted as delivery or non-delivery. Consumption does not mean
+the instruction has been completed. `watch` shows thinking activity and tool
+progress as well as reply text; Desktop and mobile retain the same tool timeline.
+
+A thinking-only output-limit stop gets one continuation in the same session.
+Normal reasoning settings remain unchanged. On that recovery only, deployments
+advertising a thinking-budget control reserve part of the existing output budget
+for an answer or action. A second failure stops rather than retrying indefinitely.
+Task sessions compact with headroom for output and tool results (normally 25% of
+capacity, at least the configured output allowance), retaining up to 64K recent
+tokens alongside the summary. Personal conversations keep their separate context
+policy. Original session records remain available.

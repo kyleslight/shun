@@ -1307,7 +1307,7 @@ test('remote catch-up reads the events a controller missed in bounded steps', as
 test('remote task lifecycle commands enforce Desktop model, rename, archive, and delete invariants', async () => {
   const app = await readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8')
   assert.match(app, /request\.kind === 'task\.model'/)
-  assert.match(app, /providerModels\.some\(item => item\.id === model\)/)
+  assert.match(app, /selectModelSettings\(settingsRef\.current, \{ workspace: settingsRef\.current\.workspace, model \}\)/)
   // A model change is durable before the command that changed it is acknowledged.
   assert.match(app, /if \(request\.kind === 'task\.model'\)[\s\S]*await saveState\(\{ tasks: nextTasks \}\)/)
   assert.match(app, /request\.kind === 'task\.rename'/)
@@ -1345,8 +1345,8 @@ test('remote task creation can browse Desktop folders and retain its selected mo
 
   assert.match(app, /request\.kind === "workspaces\.browse"[\s\S]*window\.shun\.browseWorkspaces/)
   assert.match(app, /request\.kind === "workspace\.mkdir"[\s\S]*window\.shun\.createWorkspaceFolder\(parent, name\)/)
-  assert.match(app, /request\.kind === "models\.list"[\s\S]*providerModels\.map/)
-  assert.match(app, /providerModels\.some\(model => model\.id === payload\.model\)/)
+  assert.match(app, /request\.kind === "models\.list"[\s\S]*current\.providers\.find[\s\S]*providers: remoteProviders\(current\)/)
+  assert.match(app, /const requestedSettings = selectModelSettings\(settingsRef\.current, \{[\s\S]*model: typeof payload\.model === "string" \? payload\.model : undefined/)
   assert.match(app, /model: requestedModel \|\| undefined/)
   assert.match(app, /settingsForTask\(target\)/)
 })

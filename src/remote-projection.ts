@@ -238,6 +238,9 @@ export function remoteTaskEvent(envelope: TaskEventEnvelope) {
   }
   const { runId, event } = envelope.payload
   if (event.type === 'delta') return { ...base, type: REMOTE_DELTA_EVENT, payload: { turnId: runId, delta: truncateRemoteText(event.text || '', MAX_REMOTE_EVENT_TEXT_BYTES) } }
+  if (event.type === 'reasoning') return {
+    ...base, type: 'turn.patch', payload: { turnId: runId, patch: { phase: 'Thinking' } },
+  }
   if (event.type === 'phase') return {
     ...base,
     type: 'turn.patch',

@@ -1,3 +1,5 @@
+import { SessionInputReceipts } from './session-input.ts'
+import type { SessionInputControl } from './session-input.ts'
 import { configuredProviderAdapter } from './provider-adapters.ts'
 import { mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -32,6 +34,7 @@ import { stableContextExtension } from './provider-context.ts'
 import { deploymentReasoningProvider } from './provider-reasoning.ts'
 
 export type AgentRunOptions = {
+  onInputReady?: (control: SessionInputControl) => void
   compactionSettings?: { reserveTokens: number; keepRecentTokens: number }
   agentDir: string
   sessionDir: string
@@ -41,6 +44,7 @@ export type AgentRunOptions = {
   additionalSkills?: Skill[]
   extensions?: ExtensionFactory[]
   enableSkillSearch?: boolean
+  inlineSkillLimit?: number
   activeTools: string[]
   initialImages?: ImageContent[]
   materializeToolResultImages?: (result: ToolResultImages) => Promise<AttachmentRef[]>
@@ -201,8 +205,9 @@ export async function runAgentSession(
     skillsOverride: current => {
       const skills = selectSkills(current.skills)
       searchableSkills = skills.filter(skill => !skill.disableModelInvocation)
-      if (!options.enableSkillSearch || searchableSkills.length <= MAX_INLINE_SKILLS) return { ...current, skills }
-      const inline = new Set([...searchableSkills].sort((a, b) => skillPromptPriority(b) - skillPromptPriority(a) || a.name.localeCompare(b.name)).slice(0, MAX_INLINE_SKILLS).map(skill => skill.name))
+      const inlineLimit = Math.max(0, Math.floor(options.inlineSkillLimit ?? MAX_INLINE_SKILLS))
+      if (!options.enableSkillSearch || searchableSkills.length <= inlineLimit) return { ...current, skills }
+      const inline = new Set([...searchableSkills].sort((a, b) => skillPromptPriority(b) - skillPromptPriority(a) || a.name.localeCompare(b.name)).slice(0, inlineLimit).map(skill => skill.name))
       return {
         ...current,
         skills: skills.map(skill => !skill.disableModelInvocation && !inline.has(skill.name) ? { ...skill, disableModelInvocation: true } : skill),
@@ -250,7 +255,22 @@ export async function runAgentSession(
   const pendingForwards = new Set<Promise<void>>()
   // The latest presentation reading; compaction replaces stale request usage.
   const contextState: { current?: ContextUsage } = {}
+  const inputReceipts = new SessionInputReceipts((messageId, state) => emit({ id: req.id, type: 'input-delivery', inputDelivery: { messageId, state } }))
+  let inputReady = false
+  let acceptsInput = true
   const unsubscribe = session.subscribe(event => {
+    if (event.type === 'message_start') inputReceipts.observe(event.message)
+    if (event.type === 'agent_start' && !inputReady) {
+      inputReady = true
+      options.onInputReady?.({ send: async input => {
+        if (!acceptsInput || signal.aborted || !session.isStreaming) throw Error('This run has ended. Send again to continue the conversation.')
+        // Queue directly: prompt preparation may await hooks while the run finishes.
+        // Native steering enqueues synchronously and never starts a second run.
+        inputReceipts.add(input)
+        try { await (input.mode === 'steer' ? session.steer(input.text, input.images) : session.followUp(input.text, input.images)) }
+        catch (error) { inputReceipts.remove(input); throw error }
+      } })
+    }
     options.outcomePolicy?.observe(event)
     // A policy watching the model's own stream can stop a generation that is
     // failing observably instead of waiting for the turn to end — the loop reads
@@ -281,16 +301,20 @@ export async function runAgentSession(
       preflightResult: () => signal.throwIfAborted(),
     })
     await session.waitForIdle()
+    acceptsInput = false
     await Promise.all([...pendingForwards])
     if (signal.aborted) throw signal.reason
     const last = [...session.messages].reverse().find((message): message is AssistantMessage => message.role === 'assistant')
     if (!last) throw Error('Provider returned no assistant message.')
     if (last.stopReason === 'error' || last.stopReason === 'aborted') throw Error(last.errorMessage || `Model stopped: ${last.stopReason}`)
-    if (last.stopReason === 'length' && !last.content.some(block => block.type === 'text' && block.text.trim())) throw Error('The model reached its output limit without a reply. Retry this message.')
+    if (last.stopReason === 'length' && !last.content.some(block => block.type === 'text' && block.text.trim())) throw Error('The model reached its output limit without a reply. Inspect task status and saved progress before continuing.')
     if (!last.content.some(block => block.type === 'text' && block.text.trim())) throw Error(req.settings.language === 'zh-CN' ? '模型没有返回回复正文。请重试，或切换模型后继续。' : 'The model returned no reply text. Retry or choose another model to continue.')
+    inputReceipts.close()
     emitContext(req.id, session, emit, contextState)
     emit({ id: req.id, type: 'done' })
   } finally {
+    inputReceipts.close()
+    acceptsInput = false
     // Whatever was waiting is still part of the answer.
     emit.flush()
     signal.removeEventListener('abort', abort)
@@ -652,7 +676,7 @@ export function configureManualCompaction(settingsManager: SettingsManager) {
   })
 }
 
-export async function compactAgentSession(req: AgentRequest, options: Pick<AgentRunOptions, 'agentDir' | 'sessionDir' | 'cwd' | 'sessionImages'> & { signal?: AbortSignal; compactionSettings?: { reserveTokens: number; keepRecentTokens: number } }, instructions?: string): Promise<AgentCompaction> {
+export async function compactAgentSession(req: AgentRequest, options: Pick<AgentRunOptions, 'agentDir' | 'sessionDir' | 'cwd' | 'sessionImages' | 'extensions'> & { signal?: AbortSignal; compactionSettings?: { reserveTokens: number; keepRecentTokens: number } }, instructions?: string): Promise<AgentCompaction> {
   await mkdir(options.agentDir, { recursive: true })
   await mkdir(options.sessionDir, { recursive: true })
   const cwd = options.cwd || req.settings.workspace || process.cwd()
@@ -667,6 +691,7 @@ export async function compactAgentSession(req: AgentRequest, options: Pick<Agent
     agentDir: options.agentDir,
     settingsManager,
     noExtensions: true,
+    extensionFactories: options.extensions,
     systemPrompt: productSystemPrompt(req.settings.model),
   })
   await resourceLoader.reload()

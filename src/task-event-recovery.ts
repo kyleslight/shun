@@ -7,6 +7,7 @@ export function applyProjectedAgentEvent(turn: Turn, event: AgentEvent, now = Da
     else if (text) timeline.push({ type: 'text', text })
     return { ...turn, content: turn.content + text, timeline, lastActivityAt: now }
   }
+  if (event.type === 'reasoning') return { ...turn, phase: 'Thinking', lastActivityAt: now }
   if (event.type === 'phase') return { ...turn, phase: event.text || 'Thinking', lastActivityAt: now }
   if (event.type === 'progress' && event.progress) return { ...turn, progress: event.progress, phase: event.progress.state === 'complete' ? '' : event.progress.stage, lastActivityAt: now }
   if (event.type === 'context' && event.context) {
@@ -45,7 +46,7 @@ export function recoverTaskEvents(task: Task, events: TaskEventEnvelope[], compl
     if (envelope.taskId !== task.id || envelope.seq !== previous + 1) break
     previous = envelope.seq
     const payload = envelope.payload
-    if (payload.type === 'request') {
+    if (payload.type === 'request' && !payload.delivery) {
       turns.set(payload.runId, { id: payload.runId, role: 'assistant', content: '', phase: '', error: false, startedAt: envelope.at })
     } else if (payload.type === 'agent') {
       const turn = turns.get(payload.runId)
@@ -107,7 +108,7 @@ export class TaskEventRecovery {
             if (envelope.seq > end) break
             if (envelope.taskId !== task.id || envelope.seq !== held.sequence + 1) throw Error('Task event history is incomplete.')
             const payload = envelope.payload
-            if (payload.type === 'request') held.turns.set(payload.runId, { id: payload.runId, role: 'assistant', content: '', phase: '', error: false, startedAt: envelope.at })
+            if (payload.type === 'request' && !payload.delivery) held.turns.set(payload.runId, { id: payload.runId, role: 'assistant', content: '', phase: '', error: false, startedAt: envelope.at })
             else if (payload.type === 'agent') {
               const turn = held.turns.get(payload.runId)
               if (turn) held.turns.set(payload.runId, applyProjectedAgentEvent(turn, payload.event, envelope.at))

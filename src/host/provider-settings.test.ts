@@ -61,3 +61,19 @@ test('an upgraded desktop uses shared settings and its conversation saves cannot
   assert.equal(current.apiKey, 'rotated-in-terminal')
   assert.equal(current.model, 'terminal-model')
 })
+
+test('unchanged reads and desktop saves bypass the writer lock and preserve the file', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'shun-settings-read-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const file = join(root, 'providers.json')
+  const store = new ProviderSettingsStore(file, undefined, true)
+  const config = await store.sync(initial())
+  const before = await stat(file, { bigint: true })
+  // A writer may hold the lock while readers consume its last committed document.
+  await writeFile(file + '.lock', 'held')
+  assert.deepEqual(await store.sync(empty()), config)
+  assert.deepEqual(await store.sync(config, { next: config, base: config }), config)
+  const after = await stat(file, { bigint: true })
+  assert.equal(after.ino, before.ino)
+  assert.equal(after.mtimeNs, before.mtimeNs)
+})

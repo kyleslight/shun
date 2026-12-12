@@ -190,3 +190,7 @@ test('the run that publishes sends the note, so nobody has to be watching', () =
   // No address and no credential live in this repository.
   assert.doesNotMatch(source, /likelakes07|smtp\.feishu|shun@shunagent/i)
 })
+
+test('local installer builds never reuse a commit-only artifact stamp', () => {
+  assert.match(source, /const buildStamp = buildOnly \? null : readBuildStamp\(\)/)
+})

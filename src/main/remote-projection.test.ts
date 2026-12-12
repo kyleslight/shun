@@ -622,3 +622,20 @@ test('trimmed remote history never restores opening commentary after later tools
   assert.equal(finished.turns[0].content, 'Finished.')
   assert.equal(finished.turns[0].timeline.at(-1)?.type, 'text')
 })
+
+
+test('original result retrieval sends a readable fallback to existing mobile clients', () => {
+  const event = remoteTaskEvent({ taskId: 'task', seq: 1, at: 100, payload: { type: 'agent', runId: 'run', event: { id: 'run', type: 'tool', tool: { id: 'read-result', name: 'history_read_result', input: '{"toolCallId":"opaque-id"}', state: 'done' } } } }) as any
+  const rendered = JSON.stringify(event)
+  assert.match(rendered, /Read original result/)
+  assert.doesNotMatch(rendered, /opaque-id/)
+})
+
+test('reasoning increments update thinking state without invalidating task history', () => {
+  const projected = remoteTaskEvent({ taskId: 't', seq: 5, at: 10, payload: {
+    type: 'agent', runId: 'r', event: { id: 'r', type: 'reasoning', text: 'analysis' },
+  } })
+  assert.equal(projected.type, 'turn.patch')
+  assert.deepEqual(projected.payload, { turnId: 'r', patch: { phase: 'Thinking' } })
+  assert.equal(projected.seq, 5)
+})

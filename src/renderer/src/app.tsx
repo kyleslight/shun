@@ -1,3 +1,4 @@
+import { taskModelSettings, selectModelSettings } from '../../task-model-settings';
 import { SubscriptionLogin } from './subscription-login';
 import { mergeAssistantTask } from './assistant-task-merge';
 import { TaskEventRecovery } from '../../task-event-recovery';
@@ -351,6 +352,7 @@ function normalizeProviderModels(provider: Provider, fallbackWindow: number): Pr
               vision: (item as ProviderModel).vision,
               reasoning: (item as ProviderModel).reasoning,
               toolCall: (item as ProviderModel).toolCall,
+              requestPriorityParameter: (item as ProviderModel).requestPriorityParameter === 'priority' ? 'priority' : undefined,
               toolSchemaPlacement: (item as ProviderModel).toolSchemaPlacement === 'message' ? 'message' : undefined,
               featured: (item as ProviderModel).featured,
               status: (item as ProviderModel).status,
@@ -810,13 +812,18 @@ export function App() {
     matchingWorkspaces = knownWorkspaces.filter((path) =>
       path.toLowerCase().includes(projectQuery.trim().toLowerCase()),
     ),
-    provider =
-      settings.providers.find((x) => x.id === settings.providerId) ||
-      settings.providers[0],
+    provider = (() => {
+      try {
+        const resolved = taskModelSettings(settings, task || { workspace: settings.workspace });
+        return settings.providers.find(item => item.id === resolved.providerId);
+      } catch {
+        return settings.providers.find(item => item.id === settings.providerId) || settings.providers[0];
+      }
+    })(),
     providerModels = provider ? normalizeProviderModels(provider, settings.contextWindow) : [],
-    selectedTaskModelId = task?.model || settings.model,
+    selectedTaskModelId = settings.model,
     selectedModelDefinition = providerModels.find(model => model.id === selectedTaskModelId),
-    selectedModelId = selectedModelDefinition?.id || settings.model,
+    selectedModelId = selectedTaskModelId,
     composerModels = compactProviderModelMenu(providerModels.length ? providerModels : models.map((id) => ({ id, contextWindow: settings.contextWindow, maxOutputTokens: settings.maxTokens })), selectedModelId, provider?.kind === "cloud"),
     history = turns
       .filter((x) => x.content)
@@ -2348,7 +2355,7 @@ export function App() {
           if (request.resource?.url && view.activation?.localEndpoints) void openBrowserPreview(request.resource.url, target, true);
           else {
             const currentSettings = settingsRef.current;
-            void openPluginView(view, target, { ...currentSettings, workspace: target.workspace, model: target.model || currentSettings.model }, "assistant");
+            void openPluginView(view, target, { ...currentSettings, workspace: target.workspace, model: currentSettings.model }, "assistant");
           }
         }
       }
@@ -2440,7 +2447,7 @@ export function App() {
       tasksRef.current = next;
       return next;
     });
-    setRunningByTask((active) => ({ ...active, [envelope.taskId]: payload.runId }));
+    if (!payload.delivery) setRunningByTask((active) => ({ ...active, [envelope.taskId]: payload.runId }));
   }
   function onScheduleEvent(event: LocalScheduleEvent) {
     setSchedules((items) => {
@@ -3133,16 +3140,7 @@ export function App() {
     else window.shun.showAttachmentImageMenu(preview.attachment.taskId, preview.attachment.id);
   }
   function settingsForTask(target: Task): Settings {
-    const current = settingsRef.current;
-    const provider = current.providers.find(item => item.id === current.providerId) || current.providers[0];
-    const model = provider && normalizeProviderModels(provider, current.contextWindow).find(item => item.id === (target.model || current.model));
-    return {
-      ...current,
-      workspace: target.workspace,
-      model: model?.id || current.model,
-      contextWindow: model?.contextWindow || current.contextWindow,
-      maxTokens: model?.maxOutputTokens || current.maxTokens,
-    };
+    return taskModelSettings(settingsRef.current, target);
   }
   function runPrompt(
     prompt: string,
@@ -3345,7 +3343,7 @@ export function App() {
     return true;
   }
   function selectComposerModel(model: ProviderModel) {
-    setSettings((current) => ({ ...current, model: model.id, contextWindow: model.contextWindow, maxTokens: model.maxOutputTokens }));
+    setSettings((current) => ({ ...selectModelSettings(current, { workspace: current.workspace, model: model.id }) }));
     if (task) update(task.id, current => ({ ...current, model: model.id, updatedAt: Date.now() }));
     setModelMenu(false);
   }
@@ -3799,7 +3797,7 @@ export function App() {
       if (!skill) throw Error("That Skill is not available for this task.");
       return skill;
     };
-    if (request.kind === "tasks.list") return remoteTaskList(currentTasks, runningByTask, compactingTaskId);
+    if (request.kind === "tasks.list") return remoteTaskList(currentTasks.map(task => ({ ...task, model: settingsRef.current.model })), runningByTask, compactingTaskId);
     /**
      * The plugins this machine has, as this machine is offering them.
      *
@@ -3845,7 +3843,7 @@ export function App() {
         selectedProvider: current.providerId || current.providers[0]?.id || "",
         // The windows travel too: a controller draws the peer's reading against the
         // peer's model, not against whatever this machine happens to be set to.
-        models: providerModels.map(model => ({ id: model.id, name: model.name || model.id, contextWindow: model.contextWindow, maxOutputTokens: model.maxOutputTokens })),
+        models: (current.providers.find(item => item.id === current.providerId)?.models || []).map(model => ({ id: model.id, name: model.name || model.id, contextWindow: model.contextWindow, maxOutputTokens: model.maxOutputTokens })),
         // Every provider travels, not only the active one: a controller chooses
         // between them and edits the connection of one, and the key stays here.
         providers: remoteProviders(current),
@@ -3910,9 +3908,13 @@ export function App() {
       const requestedWorkspace = typeof payload.workspace === "string"
         ? payload.workspace
         : (settings.workspace || "");
-      const requestedModel = typeof payload.model === "string" && providerModels.some(model => model.id === payload.model)
-        ? payload.model
-        : settings.model;
+      const requestedSettings = selectModelSettings(settingsRef.current, {
+        workspace: requestedWorkspace,
+        model: typeof payload.model === "string" ? payload.model : undefined,
+      });
+      const requestedModel = requestedSettings.model;
+      settingsRef.current = requestedSettings;
+      setSettings(requestedSettings);
       const initialMessage = payload.initialMessage && typeof payload.initialMessage === "object"
         ? payload.initialMessage as { text?: unknown; runId?: unknown; messageId?: unknown }
         : undefined;
@@ -3961,10 +3963,10 @@ export function App() {
       // The snapshot content and watermark must describe the same event prefix.
       if (target.conversationSource === 'service') {
         const snapshot = await window.shunHost.call('task.snapshot', { taskId: target.id });
-        return remoteTaskSnapshot({ ...target, ...snapshot.task, turns: snapshot.turns }, snapshot.activeRun, snapshot.sequence, [], [], { turnLimit: Number(payload.turnLimit) || undefined });
+        return remoteTaskSnapshot({ ...target, ...snapshot.task, turns: snapshot.turns, model: settingsRef.current.model }, snapshot.activeRun, snapshot.sequence, [], [], { turnLimit: Number(payload.turnLimit) || undefined });
       }
       const { task: recovered, sequence: latestSeq } = await taskEventRecovery.recover(target, false);
-      return remoteTaskSnapshot(recovered, runningByTask[target.id], latestSeq, queued.filter(item => item.taskId === target.id), [...remoteConfirmations.current.entries()].filter(([, value]) => value.taskId === target.id).map(([id, value]) => ({ id, title: value.title, description: value.description, risk: value.risk, question: value.question })), { turnLimit: Number(payload.turnLimit) || undefined, compacting: compactingTaskId === target.id });
+      return remoteTaskSnapshot({ ...recovered, model: settingsRef.current.model }, runningByTask[target.id], latestSeq, queued.filter(item => item.taskId === target.id), [...remoteConfirmations.current.entries()].filter(([, value]) => value.taskId === target.id).map(([id, value]) => ({ id, title: value.title, description: value.description, risk: value.risk, question: value.question })), { turnLimit: Number(payload.turnLimit) || undefined, compacting: compactingTaskId === target.id });
     }
     // Every picture the task holds: a controller reads a page of turns at a time, so
     // a viewer on the other machine is otherwise only as complete as the pages it has
@@ -4047,7 +4049,9 @@ export function App() {
     }
     if (request.kind === 'task.model') {
       const model = String(payload.model || '').trim();
-      if (!providerModels.some(item => item.id === model)) throw Error('Model is unavailable.');
+      const nextSettings = selectModelSettings(settingsRef.current, { workspace: settingsRef.current.workspace, model });
+      settingsRef.current = nextSettings;
+      setSettings(nextSettings);
       const nextTasks = currentTasks.map(item => item.id === taskId ? { ...item, model, updatedAt: Date.now() } : item);
       tasksRef.current = nextTasks;
       setTasks(nextTasks);

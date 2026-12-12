@@ -221,7 +221,7 @@ test('controller snapshots share incremental recovery with a matching watermark'
   const handler = app.slice(app.indexOf('if (request.kind === "task.snapshot")'), app.indexOf('if (request.kind === "task.history")'))
   assert.match(handler, /const \{ task: recovered, sequence: latestSeq \} = await taskEventRecovery.recover\(target, false\)/)
   assert.doesNotMatch(handler, /readTaskEventHistory/)
-  assert.match(handler, /remoteTaskSnapshot\(recovered, runningByTask\[target.id\], latestSeq,/)
+  assert.match(handler, /remoteTaskSnapshot\(\{ \.\.\.recovered, model: settingsRef\.current\.model \}, runningByTask\[target.id\], latestSeq,/)
 })
 
 test('a long task opens without its reader replaying the history behind it', async () => {
@@ -409,7 +409,7 @@ test('a controller that is watching one task is streamed that task and still tol
   // Only the stream is dropped for a task nobody is watching. What moves a row —
   // a start, a finish, a rename — still arrives, because a task list that
   // stopped following those would be a worse list rather than a cheaper one.
-  assert.match(service, /const streaming = projected\.type === REMOTE_DELTA_EVENT\n\s+await Promise\.all/)
+  assert.match(service, /const streaming = isRemoteDetailEvent\(projected\.type\)\n\s+await Promise\.all/)
   assert.match(service, /if \(streaming && watched && !watched\.has\(event\.taskId\)\) return Promise\.resolve\(\)/)
   // And a link that has declared nothing keeps receiving everything: the phone
   // client predates this call, and its silence is not "watching nothing".
@@ -653,10 +653,10 @@ test('a remote conversation keeps arriving: pushes, a snapshot net, and being fo
   assert.match(session, /async function refreshFromSnapshot\(/)
   // The peer's list row is where a controller finds a compaction it was never
   // told about, and where it stops believing one that is over.
-  assert.match(app, /remoteTaskList\(currentTasks, runningByTask, compactingTaskId\)/)
+  assert.match(app, /remoteTaskList\(currentTasks\.map\(task => \(\{ \.\.\.task, model: settingsRef\.current\.model \}\)\), runningByTask, compactingTaskId\)/)
   // The peer's list row is where a controller finds a compaction it was never
   // told about, and where it stops believing one that is over.
-  assert.match(app, /remoteTaskList\(currentTasks, runningByTask, compactingTaskId\)/)
+  assert.match(app, /remoteTaskList\(currentTasks\.map\(task => \(\{ \.\.\.task, model: settingsRef\.current\.model \}\)\), runningByTask, compactingTaskId\)/)
   assert.match(session, /const snapshot = await window\.shun\.requestRemoteDesktop\(target\.desktopId, "task\.snapshot"/)
   // A snapshot that could not be read answers the caller "no", which is what
   // separates a peer that is quiet from a snapshot that said everything is fine.

@@ -55,6 +55,10 @@ type RemoteServiceOptions = {
   onLinkClosed?: (linkId: string) => void
 }
 
+export function isRemoteDetailEvent(type: unknown) {
+  return type === REMOTE_DELTA_EVENT || type === 'turn.patch' || type === 'turn.entry' || type === 'invalidate'
+}
+
 const remoteDebugEnabled = process.env.SHUN_REMOTE_DEBUG === '1'
 const SEND_SEQUENCE_RESERVATION = 256
 const REMOTE_CONNECTION_STABLE_MS = 30_000
@@ -192,12 +196,10 @@ export class RemoteRelayService {
   async pushTaskEvent(event: TaskEventEnvelope, options: { quiet?: boolean } = {}) {
     const base = remoteTaskEvent(event)
     const projected = options.quiet ? { ...base, payload: { ...base.payload, silent: true } } : base
-    // A run streams a delta every display tick, and a controller showing
-    // another task reads none of them — it reads the task whole when it opens
-    // it. That is the entire cost of a live link, and the only frames that are
-    // dropped here. Everything else is rare enough that the task list is worth
-    // more than the frames it costs.
-    const streaming = projected.type === REMOTE_DELTA_EVENT
+    // Detail events are recoverable from the snapshot when a task is opened.
+    // Only subscribed controllers need live text, phase, tool, and refresh
+    // updates. Lifecycle and approval notifications still reach every link.
+    const streaming = isRemoteDetailEvent(projected.type)
     await Promise.all(this.#state.links.map(link => {
       const watched = this.#watched.get(link.id)
       if (options.quiet && !watched?.has(event.taskId)) return Promise.resolve()
@@ -399,9 +401,9 @@ export class RemoteRelayService {
 
   async #write(link: RemoteLink, payload: ResponseFrame | { kind: 'push'; event: unknown }) {
     // Completion/approval events remain eligible for background notification delivery.
-    // Only recoverable text increments are suppressed when the peer is disconnected.
+    // Recoverable conversation detail is suppressed when the peer is disconnected.
     if (payload.kind === 'push' && 'event' in payload && this.#peerOnline.get(link.id) === false &&
-      (payload.event as { type?: unknown } | undefined)?.type === REMOTE_DELTA_EVENT) return
+      isRemoteDetailEvent((payload.event as { type?: unknown } | undefined)?.type)) return
     const socket = this.#sockets.get(link.id)
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       remoteDebug('send skipped while disconnected', { id: link.id.slice(0, 8), kind: payload.kind })

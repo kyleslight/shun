@@ -36,3 +36,30 @@ test('deleted service conversations disappear without replacing native identity'
  const shared: Task = { ...task, conversationSource: 'service', turns: [] }
  assert.deepEqual(mergeHostConversations([shared], []), [])
 })
+
+test('quiet history needs only a list, and a reconnect fetches only changed conversations', async () => {
+  const other = { ...task, id: 'other' }
+  let sequence = 12
+  let offline = false
+  const requests: string[] = []
+  const bridge = new HostConversations(async (method, input) => {
+    if (offline) throw Error('disconnected')
+    requests.push(method + (input?.taskId ? '/' + input.taskId : ''))
+    if (method === 'task.list') return [{ ...task, sequence }, { ...other, sequence: 7 }]
+    if (method === 'task.snapshot') return { task: input?.taskId === task.id ? task : other, turns: [], sequence: input?.taskId === task.id ? 12 : 7, trustRequired: false }
+    assert.equal(input?.after, 12)
+    return { task, events: [{ taskId: task.id, seq: 13, at: 1, payload: { type: 'request', text: 'Next', runId: 'run' } }], trustRequired: false }
+  })
+  await bridge.poll()
+  requests.length = 0
+  await bridge.poll()
+  assert.deepEqual(requests, ['task.list'])
+  offline = true
+  await assert.rejects(bridge.poll())
+  offline = false
+  sequence++
+  requests.length = 0
+  assert.equal((await bridge.poll())[0].sequence, 13)
+  await bridge.poll()
+  assert.deepEqual(requests, ['task.list', 'task.events/shared', 'task.list'])
+})

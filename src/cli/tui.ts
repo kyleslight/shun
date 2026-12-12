@@ -263,6 +263,12 @@ export async function runTui(call: HostCall, options: { taskId?: string; workspa
       await selectTask(id); return
     }
     if (!snapshot) throw Error('Create a task with /new first.')
+    if (['/steer', '/queue', '/interrupt', '/continue'].includes(name)) {
+      const text = argument || (name === '/continue' ? 'Continue the current task.' : '')
+      if (!text.trim()) throw Error(`Provide a message after ${name}.`)
+      const result = await call('task.input', { taskId: snapshot.task.id, text, attachments: attachments.map(item => item.id), mode: name === '/queue' ? 'followUp' : name === '/interrupt' ? 'interrupt' : 'steer' })
+      activeRun = result.runId; attachments = []; showAttachments(); notice(result.delivery === 'queued' ? 'Message queued.' : 'Started.'); return
+    }
     if (name === '/stop') { await call('task.stop', { taskId: snapshot.task.id }); return }
     if (name === '/trust') { await trust(); return }
     if (name === '/paste') { await addImage(await clipboardImage(), `Screenshot-${Date.now()}.png`); return }
@@ -305,10 +311,10 @@ export async function runTui(call: HostCall, options: { taskId?: string; workspa
     try {
       if (value.startsWith('/')) { editor.setText(''); await command(value); return }
       if (!snapshot) throw Error('Create a task with /new first.')
-      if (activeRun) throw Error('This task is running. Keep drafting, or use /stop.')
       if (snapshot.trustRequired) await trust()
       if (!snapshot.task.model) await configureModel(snapshot.task.id)
-      const result = await call('task.send', { taskId: snapshot.task.id, text: value, attachments: attachments.map(item => item.id) })
+      const result = await call('task.input', { taskId: snapshot.task.id, text: value, attachments: attachments.map(item => item.id), mode: 'steer' })
+      if (result.delivery === 'queued') notice('Queued for the next model turn.')
       activeRun = result.runId; editor.addToHistory(value); attachments = []; showAttachments(); refresh()
     } catch (error) {
       if (!value.startsWith('/') && !editor.getText()) editor.setText(value)

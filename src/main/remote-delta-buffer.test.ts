@@ -45,3 +45,21 @@ test('one minute of 60 Hz text becomes at most 241 frames without losing text', 
   assert.equal(output.join('').length, 3600)
   assert.ok(output.length <= 241, `frames: ${output.length}`)
 })
+
+test('task stream preserves reasoning, text and tool order while allocating far fewer events', async t => {
+  const { TaskStreamBuffer } = await import('./remote-delta-buffer.ts')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const events: import('../shared.ts').AgentEvent[] = []
+  const stream = new TaskStreamBuffer(event => events.push(event))
+  for (let i = 0; i < 3600; i++) { stream.push({ id: 'r', type: 'reasoning', text: '思' }); t.mock.timers.tick(1000 / 60) }
+  stream.push({ id: 'r', type: 'delta', text: 'answer' })
+  stream.push({ id: 'r', type: 'delta', text: ' end' })
+  stream.push({ id: 'r', type: 'done' })
+  t.mock.timers.tick(1000)
+  assert.ok(events.length < 250)
+  assert.equal(events.filter(e => e.type === 'reasoning').map(e => e.text).join(''), '思'.repeat(3600))
+  assert.equal(events.filter(e => e.type === 'delta').map(e => e.text).join(''), 'answer end')
+  assert.equal(events.at(-1)?.type, 'done')
+  const thinkingEnd = events.findIndex(e => e.type === 'delta')
+  assert.ok(events.slice(thinkingEnd).every(e => e.type !== 'reasoning'))
+})

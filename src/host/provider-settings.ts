@@ -40,7 +40,30 @@ export class ProviderSettingsStore {
       return settings
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw Error('Shun could not read the desktop provider settings.'); }
   }
+  private async read(): Promise<Document | undefined> {
+    try { return JSON.parse(await readFile(this.file, 'utf8')) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  }
+
+  private async resolve(doc: Document | undefined, fallback: ProviderSettings, update?: { next: ProviderSettings; base: ProviderSettings }): Promise<Document> {
+    const legacy = doc?.sharedDesktop ? undefined : await this.legacy()
+    let next = doc || { config: legacy?.providers.length ? legacy : fallback, legacy }
+    if (doc && legacy && !same(legacy, doc.legacy)) {
+      const base = doc.legacy || { ...legacy, providers: [], providerId: '', model: '', endpoint: '', apiKey: '' }
+      next = { ...doc, legacy, config: mergeProviderSettings(doc.config, legacy, base) }
+    }
+    if (update) {
+      const config = mergeProviderSettings(next.config, update.next, update.base)
+      if (!same(next.config, config)) next = { ...next, config }
+    }
+    if (this.sharedDesktop && !next.sharedDesktop) next = { ...next, sharedDesktop: true }
+    return next
+  }
+
   async sync(fallback: ProviderSettings, update?: { next: ProviderSettings; base: ProviderSettings }): Promise<ProviderSettings> {
+    const current = await this.read()
+    const proposed = await this.resolve(current, fallback, update)
+    if (current === proposed) return structuredClone(proposed.config)
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 })
     const lock = `${this.file}.lock`, deadline = Date.now() + 5000
     for (;;) {
@@ -55,16 +78,10 @@ export class ProviderSettingsStore {
       }
     }
     try {
-      let doc: Document | undefined
-      try { doc = JSON.parse(await readFile(this.file, 'utf8')) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-      const legacy = doc?.sharedDesktop ? undefined : await this.legacy()
-      if (!doc) doc = { config: legacy?.providers.length ? legacy : fallback, legacy }
-      else if (legacy && !same(legacy, doc.legacy)) {
-        doc.config = mergeProviderSettings(doc.config, legacy, doc.legacy || { ...legacy, providers: [], providerId: '', model: '', endpoint: '', apiKey: '' })
-        doc.legacy = legacy
-      }
-      if (update) doc.config = mergeProviderSettings(doc.config, update.next, update.base)
-      if (this.sharedDesktop) doc.sharedDesktop = true
+      // Rebase the edit on the latest atomic document after acquiring the writer lock.
+      const latest = await this.read()
+      const doc = await this.resolve(latest, fallback, update)
+      if (doc === latest) return structuredClone(doc.config)
       const bytes = JSON.stringify(doc), temporary = `${this.file}.${randomUUID()}.tmp`
       await writeFile(temporary, bytes, { mode: 0o600 })
       await rename(temporary, this.file)

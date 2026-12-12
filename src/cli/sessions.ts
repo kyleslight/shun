@@ -28,7 +28,7 @@ export async function startSession(call: HostCall, options: { workspace: string;
 
 export function launchOptions(args: string[], cwd: string) {
   let positional: string | undefined
-  if (!['run', 'tasks', 'desktop'].includes(args[0])) {
+  if (!['run', 'send', 'continue', 'interrupt', 'stop', 'watch', 'status', 'tasks', 'desktop'].includes(args[0])) {
     for (let index = 0; index < args.length; index++) {
       const argument = args[index]
       if (['--task', '--session', '--workspace'].includes(argument)) { index++; continue }

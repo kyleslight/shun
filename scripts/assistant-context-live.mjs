@@ -9,6 +9,8 @@ import { randomUUID } from 'node:crypto'
 import { runAgentSession, compactAgentSession } from '../src/main/agent-runtime.ts'
 import { AssistantTopicStore, assistantTopicTools, assistantTopicExtension } from '../src/main/assistant-topics.ts'
 import { AssistantMemoryStore, assistantMemoryTools, assistantContextExtension } from '../src/main/assistant-memory.ts'
+import { assistantResponseExtension } from '../src/main/assistant-response.ts'
+import { assistantEvidenceExtension } from '../src/main/assistant-evidence.ts'
 import { assistantContextPolicy, assistantForegroundContextExtension } from '../src/main/assistant-context.ts'
 import { continueAssistantTask } from '../src/main/assistant-task-continuation.ts'
 import { createRequestTimingExtension } from '../src/main/request-timing.ts'
@@ -17,7 +19,9 @@ const directory = resume || await mkdtemp(join(tmpdir(), 'shun-context-live-'))
 const saved = JSON.parse(await readFile(process.env.SHUN_BENCH_STATE || join(homedir(), 'Library/Application Support/Shun/state.json'), 'utf8'))
 let shared = {}; try { shared = JSON.parse(await readFile(join(homedir(), '.shun/providers.json'), 'utf8')).config || {} } catch {}
 const configured = { ...saved.settings, ...shared }
-const selectedProvider = configured.providers.find(provider => provider.id === configured.providerId)
+const selectedProvider = configured.providers.find(provider => process.env.SHUN_BENCH_PROVIDER ? provider.name === process.env.SHUN_BENCH_PROVIDER : provider.id === configured.providerId)
+if (!selectedProvider) throw Error('Benchmark provider is unavailable.')
+if (process.env.SHUN_BENCH_PROVIDER) Object.assign(configured, { providerId: selectedProvider.id, endpoint: selectedProvider.endpoint, apiKey: selectedProvider.apiKey, model: selectedProvider.models?.[0]?.id })
 const selectedModel = selectedProvider?.models?.find(model => model.id === configured.model)
 const settings = { ...configured, contextWindow: selectedModel?.contextWindow || configured.contextWindow, maxTokens: selectedModel?.maxOutputTokens || configured.maxTokens, workspace: directory }
 const taskId = resume ? (await readdir(join(directory, 'sessions'))).find(name => name.endsWith('.jsonl')).split('_').at(-1).replace('.jsonl', '') : randomUUID(), common = { cwd: directory, agentDir: join(directory, 'agent'), sessionDir: join(directory, 'sessions'), enableExtensionTools: false }
@@ -43,8 +47,8 @@ async function run(text, label) {
   const policy = assistantContextPolicy(request, 'assistant'), events = [], start = Date.now(), requestTimings = []
   const tools = [...assistantTopicTools(topics, taskId, { messageId: request.messageId, text }, async () => false), ...assistantMemoryTools(memory, taskId)]
   await runAgentSession(policy.request, AbortSignal.timeout(180000), event => events.push({ at: Date.now(), ...event }), {
-    ...common, compactionSettings: policy.compactionSettings, customTools: tools, activeTools: tools.map(tool => tool.name),
-    extensions: [assistantForegroundContextExtension(policy.request), assistantContextExtension({ personal: true, readUpdates: async () => [] }), assistantTopicExtension(topics, taskId), createRequestTimingExtension(timing => requestTimings.push(timing))],
+    ...common, compactionSettings: policy.compactionSettings, customTools: tools, activeTools: [...tools.map(tool => tool.name), 'history_read_result'],
+    extensions: [assistantResponseExtension(), assistantForegroundContextExtension(policy.request), assistantEvidenceExtension, assistantContextExtension({ personal: true, readUpdates: async () => [] }), assistantTopicExtension(topics, taskId), createRequestTimingExtension(timing => requestTimings.push(timing))],
   })
   const row = { label, elapsedMs: Date.now() - start, firstVisibleMs: events.find(event => event.type === 'delta')?.at - start,
     settleAfterLastVisibleMs: Date.now() - (events.findLast(event => event.type === 'delta')?.at || start),
@@ -63,7 +67,7 @@ for (let i = resume ? 8 : 0; !process.argv.includes('--concurrency-only') && i <
   }
   if (i === 8 && !resume) {
     const start = Date.now()
-    const summary = await compactAgentSession({ id: randomUUID(), taskId, text: '', history: [], settings }, { ...common, signal: AbortSignal.timeout(120000) }, 'Write concise working notes, not an execution narrative. Keep all four topics distinct, including latest corrections, constraints and unfinished work. Omit logs and completed intermediate steps; retain artifact references and topic IDs.')
+    const summary = await compactAgentSession({ id: randomUUID(), taskId, text: '', history: [], settings }, { ...common, signal: AbortSignal.timeout(180000), compactionSettings: { ...assistantContextPolicy({ settings }, 'assistant').compactionSettings, reserveTokens: 8192 } }, 'Write concise working notes, not an execution narrative. Keep all four topics distinct, including latest corrections, constraints and unfinished work. Omit logs and completed intermediate steps; retain artifact references and topic IDs.')
     results.push({ label: 'explicit-compaction-boundary', elapsedMs: Date.now() - start, ...summary })
     console.log(JSON.stringify({ label: 'explicit-compaction-boundary', elapsedMs: Date.now() - start, tokensBefore: summary.tokensBefore, tokensAfter: summary.tokensAfter }))
   }

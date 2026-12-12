@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { AssistantIdleMaintenance } from './assistant-idle-maintenance.ts'
+import { AssistantIdleMaintenance, AssistantMaintenanceBudget } from './assistant-idle-maintenance.ts'
 import { AssistantTaskDeliveryQueue } from './assistant-task-continuation.ts'
 
 test('foreground cancels maintenance and waits for disposal before touching the session', async () => {
@@ -79,19 +79,40 @@ test('another task does not wait for a slow compaction cancellation', async () =
   await sameSession
 })
 
-test('personal maintenance leaves growth room and cannot loop on a high post-compaction baseline', async () => {
-  const { AssistantMaintenanceBudget } = await import('./assistant-idle-maintenance.ts')
+test('personal maintenance requires both growth and cooldown after a successful summary', () => {
   const budget = new AssistantMaintenanceBudget()
-  assert.equal(budget.shouldSchedule('a', 25000, 0), true)
+  assert.equal(budget.shouldSchedule('a', 46000, 0), false)
+  assert.equal(budget.shouldSchedule('a', 58000, 0), true)
   budget.completed('a', 1000)
-  assert.equal(budget.shouldSchedule('a', 25000, 2000), false)
-  assert.equal(budget.shouldSchedule('a', 25000, 100000), false)
-  assert.equal(budget.shouldSchedule('a', 28500, 100000), false)
-  assert.equal(budget.shouldSchedule('a', 30000, 100000), true)
+  assert.equal(budget.shouldSchedule('a', 46000, 2000), false)
+  assert.equal(budget.shouldSchedule('a', 58000, 3000), false)
+  assert.equal(budget.shouldSchedule('a', 58000, 100000), true)
   budget.completed('a', 100000)
-  assert.equal(budget.shouldSchedule('a', 14000, 101000), false)
-  assert.equal(budget.shouldSchedule('a', 25000, 102000), false)
-  assert.equal(budget.shouldSchedule('a', 25000, 170000), true)
-  assert.equal(budget.shouldSchedule('a', 32768, 102000), true, 'burst ceiling still permits recovery')
-  assert.equal(budget.shouldSchedule('b', 25000, 102000), true, 'independent task is unaffected')
+  assert.equal(budget.shouldSchedule('a', 60000, 101000), false)
+  assert.equal(budget.shouldSchedule('a', 64000, 170000), false)
+  assert.equal(budget.shouldSchedule('a', 70000, 171000), true)
+  assert.equal(budget.shouldSchedule('b', 58000, 102000), true)
+})
+
+test('fixed overhead above the target does not create an idle compaction loop', () => {
+  const budget = new AssistantMaintenanceBudget()
+  assert.equal(budget.shouldSchedule('overhead', 70000, 0), true)
+  budget.completed('overhead', 1000)
+  assert.equal(budget.shouldSchedule('overhead', 70000, 2000), false)
+  assert.equal(budget.shouldSchedule('overhead', 70000, 120000), false)
+  assert.equal(budget.shouldSchedule('overhead', 74000, 180000), false)
+  assert.equal(budget.shouldSchedule('overhead', 80000, 181000), true)
+})
+
+
+test('default maintenance leaves a minute for natural follow-ups before starting a summary', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let checks = 0
+  const maintenance = new AssistantIdleMaintenance()
+  maintenance.schedule(() => { checks++; return false }, async () => {}, error => assert.fail(String(error)))
+  t.mock.timers.tick(59_999)
+  assert.equal(checks, 0)
+  t.mock.timers.tick(1)
+  assert.equal(checks, 1)
+  maintenance.cancel('default')
 })

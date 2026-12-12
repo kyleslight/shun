@@ -1,6 +1,6 @@
 import type { MarketplaceCategory, MarketplaceEntry, MarketplaceSearchResponse } from './marketplace.ts'
 export type ProviderApi = 'openai-completions' | 'openai-responses' | 'anthropic-messages' | 'google-generative-ai' | 'bedrock-converse-stream' | 'azure-openai-responses'
-export type ProviderModel = { id: string; name?: string; family?: string; releaseDate?: string; lastUpdated?: string; contextWindow: number; maxOutputTokens: number; vision?: boolean; reasoning?: boolean; toolCall?: boolean; toolSchemaPlacement?: 'message'; featured?: boolean; status?: 'alpha' | 'beta' | 'deprecated'; enabled?: boolean }
+export type ProviderModel = { id: string; name?: string; family?: string; releaseDate?: string; lastUpdated?: string; contextWindow: number; maxOutputTokens: number; vision?: boolean; reasoning?: boolean; toolCall?: boolean; requestPriorityParameter?: 'priority'; toolSchemaPlacement?: 'message'; featured?: boolean; status?: 'alpha' | 'beta' | 'deprecated'; enabled?: boolean }
 /** What a provider advertises about one model in its /models listing; capability fields are optional because most servers omit them. */
 export type ProviderModelRef = { id: string; contextWindow?: number; maxOutputTokens?: number; reasoningBudgetParameter?: 'thinking_budget' }
 export type Provider = { id: string; name: string; kind: 'ollama' | 'lmstudio' | 'vllm' | 'llamacpp' | 'cloud' | 'custom'; catalogId?: string; authMode?: 'subscription'; api?: ProviderApi; endpoint: string; apiKey: string; contextWindow: number; models?: ProviderModel[]; enabled?: boolean }
@@ -567,7 +567,7 @@ export type StateSaveDelta = {
 }
 /** `needsFull` is a store that has drifted away from this window's list asking to be replaced in full. */
 export type StateSaveOutcome = { ok: true } | { ok: false; needsFull: true }
-export type AgentEvent = { id: string; type: 'phase' | 'progress' | 'delta' | 'reasoning' | 'tool' | 'compacted' | 'context' | 'title' | 'done' | 'cancelled' | 'error'; text?: string; tool?: ToolEvent; context?: ContextUsage; progress?: RunProgress }
+export type AgentEvent = { id: string; type: 'input-delivery' | 'phase' | 'progress' | 'delta' | 'reasoning' | 'tool' | 'compacted' | 'context' | 'title' | 'done' | 'cancelled' | 'error'; text?: string; inputDelivery?: { messageId: string; state: 'consumed' | 'not-consumed' }; tool?: ToolEvent; context?: ContextUsage; progress?: RunProgress }
 export type RemoteQueueItem = { id: string; taskId: string; text: string; attachments?: AttachmentRef[] }
 /**
  * A question one machine is waiting on another to answer.
@@ -594,7 +594,7 @@ export type RemoteTaskStateEvent =
    */
   | { kind: 'context.compaction'; state: 'ready' | 'compacting' | 'compacted'; used?: number; total?: number }
 export type TaskProductEvent =
-  | { type: 'request'; runId: string; messageId?: string; text: string; attachments?: AttachmentRef[]; source?: AgentRequest['source']; schedule?: AgentRequest['schedule'] }
+  | { type: 'request'; delivery?: 'steer' | 'followUp'; runId: string; messageId?: string; text: string; attachments?: AttachmentRef[]; source?: AgentRequest['source']; schedule?: AgentRequest['schedule'] }
   | { type: 'agent'; runId: string; event: AgentEvent }
   | { type: 'remote'; event: RemoteTaskStateEvent }
 export type TaskEventEnvelope = { taskId: string; seq: number; at: number; payload: TaskProductEvent }

@@ -1,3 +1,4 @@
+import { taskModelSettings } from './task-model-settings.ts'
 import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
@@ -208,15 +209,16 @@ test('automatic compaction reports retained context instead of the stale total',
   } finally { await server.close() }
 })
 
-test('personal history compacts once, retains originals and then grows by stable appends across reopened runs', async () => {
+test('personal idle summary preserves originals and 46K follow-ups never recompact on reopened runs', async () => {
+  const { assistantResponseExtension } = await import('./assistant-response.ts')
   let ordinaryRequests = 0, summaries = 0
-  const source = 'Original decision KEEP-PROJECT-ALPHA. ' + 'Detailed earlier evidence. '.repeat(1200)
+  const source = 'Original decision KEEP-PROJECT-ALPHA. ' + 'Detailed earlier evidence. '.repeat(2400)
   const server = await withServer((body, res) => {
     const isSummary = JSON.stringify(body.messages).includes('<conversation>')
     if (isSummary) summaries++
     else ordinaryRequests++
     const response = textResponse(body.model, isSummary ? 'Preserve KEEP-PROJECT-ALPHA. Work remains in the existing project.' : ordinaryRequests <= 3 ? source : 'Acknowledged.')
-    Object.assign(response[1], { usage: { prompt_tokens: isSummary ? 500 : ordinaryRequests === 3 ? 60_000 : 10, completion_tokens: 2, total_tokens: isSummary ? 502 : ordinaryRequests === 3 ? 60_002 : 12 } })
+    Object.assign(response[1], { usage: { prompt_tokens: isSummary ? 500 : ordinaryRequests === 3 ? 60_000 : ordinaryRequests > 3 ? 46_000 : 10, completion_tokens: 2, total_tokens: isSummary ? 502 : ordinaryRequests === 3 ? 60_002 : ordinaryRequests > 3 ? 46_002 : 12 } })
     sse(res, response)
   })
   const root = await mkdtemp(join(tmpdir(), 'shun-personal-working-set-'))
@@ -225,11 +227,15 @@ test('personal history compacts once, retains originals and then grows by stable
   const configured = { ...settings(server.endpoint), contextWindow: 524_288 }
   const run = async (text: string, personal = true) => {
     const policy = assistantContextPolicy({ id: crypto.randomUUID(), taskId: personal ? taskId : 'independent-task', text, history: [], settings: configured }, personal ? 'assistant' : undefined)
-    await runAgentSession(policy.request, new AbortController().signal, e => events.push(e), { ...common, compactionSettings: policy.compactionSettings })
+    await runAgentSession(policy.request, new AbortController().signal, e => events.push(e), { ...common, compactionSettings: policy.compactionSettings, extensions: personal ? [assistantForegroundContextExtension(policy.request), assistantResponseExtension()] : [] })
   }
   try {
     for (const text of ['Original user constraint KEEP-PROJECT-ALPHA', 'Continue evidence', 'Complete this stage']) await run(text)
-    assert.ok(summaries > 0, 'large personal history must compact below the physical model limit')
+    assert.equal(summaries, 0, 'soft working-set target must never block ordinary foreground requests')
+    const policy = assistantContextPolicy({ id: crypto.randomUUID(), taskId, text: '', history: [], settings: configured }, 'assistant')
+    await compactAgentSession(policy.request, { ...common, compactionSettings: { ...policy.compactionSettings!, reserveTokens: 8192 } }, 'Preserve the decisions for the next turn.')
+    assert.ok(summaries > 0, 'idle maintenance can compact below the physical capacity')
+    const foregroundEvents = events.length
     const count = summaries
     const continuationBodies: any[] = []
     for (let i = 0; i < 5; i++) {
@@ -237,13 +243,14 @@ test('personal history compacts once, retains originals and then grows by stable
       continuationBodies.push(server.bodies.at(-1))
     }
     assert.equal(summaries, count, 'normal follow-ups must not repeatedly rewrite the summary')
+    assert.equal(events.slice(foregroundEvents).some(e => e.type === 'context' && e.context?.state === 'compacting'), false, 'no compaction spinner for ordinary follow-ups')
     for (let i = 1; i < continuationBodies.length; i++) {
       const before = continuationBodies[i - 1].messages
       assert.deepEqual(continuationBodies[i].messages.slice(0, before.length), before)
     }
     const compactedWire = JSON.stringify(continuationBodies[0].messages)
     assert.match(compactedWire, /KEEP-PROJECT-ALPHA/)
-    assert.ok((compactedWire.match(/Detailed earlier evidence\./g) || []).length < 3 * 1200, 'old evidence must leave the working set while recent complete messages remain')
+    assert.ok((compactedWire.match(/Detailed earlier evidence\./g) || []).length < 3 * 2400, 'old evidence must leave the working set while recent complete messages remain')
     const files = await readdir(common.sessionDir)
     const original = await readFile(join(common.sessionDir, files[0]), 'utf8')
     assert.ok(original.includes(source), 'original transcript must remain recoverable on disk')
@@ -1025,6 +1032,41 @@ test('large installed Skill sets keep bounded prompt metadata and remain searcha
   } finally { await server.close() }
 })
 
+test('zero inline Skill metadata preserves discovery and execution', async () => {
+  let turn = 0
+  const server = await withServer((body, res) => {
+    const system = String(body.messages.find((message: any) => message.role === 'system')?.content || '')
+    const names = (body.tools || []).map((tool: any) => tool.function?.name)
+    if (turn++ === 0) {
+      assert.equal((system.match(/<skill>/g) || []).length, 0)
+      assert.doesNotMatch(system, /z-special-weather/)
+      assert.equal(names.includes('skill_search'), true)
+      sse(res, toolResponse(body.model, 'skill_search', '{"query":"meteorology forecast"}'))
+    } else {
+      const lastToolContent = String(body.messages.findLast((message: any) => message.role === 'tool')?.content || '')
+      assert.match(lastToolContent, /z-special-weather/)
+      assert.match(lastToolContent, /SKILL\.md:/)
+      sse(res, textResponse(body.model, 'skill found'))
+    }
+  })
+  const root = await mkdtemp(join(tmpdir(), 'shun-agent-many-skills-')), agentDir = join(root, 'agent')
+  for (let index = 0; index < 29; index++) {
+    const directory = join(agentDir, 'skills', `generic-${String(index).padStart(2, '0')}`)
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, 'SKILL.md'), `---\nname: generic-${String(index).padStart(2, '0')}\ndescription: Generic workflow number ${index}.\n---\n\nGeneric instructions.\n`)
+  }
+  const special = join(agentDir, 'skills', 'z-special-weather')
+  await mkdir(special, { recursive: true })
+  await writeFile(join(special, 'SKILL.md'), '---\nname: z-special-weather\ndescription: Analyze meteorology data and produce a weather forecast.\n---\n\nUse verified weather observations.\n')
+  try {
+    const req: AgentRequest = { id: crypto.randomUUID(), taskId: crypto.randomUUID(), text: 'forecast', history: [], settings: settings(server.endpoint) }
+    await runAgentSession(req, new AbortController().signal, () => {}, {
+      agentDir, sessionDir: join(root, 'sessions'), activeTools: ['read'], enableSkillSearch: true, inlineSkillLimit: 0,
+    })
+    assert.equal(turn, 2)
+  } finally { await server.close() }
+})
+
 test('a Skill written while the run is working is searchable in that same run', async () => {
   const root = await mkdtemp(join(tmpdir(), 'shun-agent-live-skill-')), agentDir = join(root, 'agent')
   const skillDirectory = join(agentDir, 'skills', 'daily-build-digest')
@@ -1503,14 +1545,14 @@ test('lookup delivery reaches the provider through the normal task session', asy
   try{
     await runAgentSession({id:crypto.randomUUID(),taskId:crypto.randomUUID(),text:'What is the capacity?',history:[],settings:settings(server.endpoint)},new AbortController().signal,()=>{},{
       agentDir:join(root,'agent'),sessionDir:join(root,'sessions'),activeTools:['web_search'],customTools:[fixture],
-      extensions:[createLookupDeliveryExtension({enabled:true,resolveReasoningBudget:async()=> 'thinking_budget'}), createRequestTimingExtension(row => timings.push(row))],
+      extensions:[createLookupDeliveryExtension({enabled:true}), createRequestTimingExtension(row => timings.push(row))],
     })
     assert.equal(server.bodies.length,2)
     const delivery=server.bodies[1]
-    assert.equal(delivery.thinking_budget,768)
+    assert.equal(delivery.thinking_budget,undefined)
     assert.equal(timings.length, 2)
     assert.equal(timings[0].thinkingBudget, undefined)
-    assert.equal(timings[1].thinkingBudget, 768)
+    assert.equal(timings[1].thinkingBudget, undefined)
     assert.ok(timings[1].firstTextMs !== undefined)
     assert.equal(delivery.messages.at(-1).role,'tool')
     assert.equal(delivery.messages.filter((message: any) => message.role === 'user').length, 1)
@@ -1711,7 +1753,7 @@ test('a large incoming message uses the physical reply budget, independently of 
     await runAgentSession(policy.request, new AbortController().signal, () => {}, { agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [], compactionSettings: policy.compactionSettings })
     const sent = server.bodies[0]
     assert.ok((sent.max_tokens ?? sent.max_completion_tokens) > 1, 'a soft working-set target must not turn the response into a one-token request')
-    assert.equal(policy.request.settings.contextWindow - policy.compactionSettings!.reserveTokens, 21_504)
+    assert.equal(policy.request.settings.contextWindow - policy.compactionSettings!.reserveTokens, 516_096)
   } finally { await server.close() }
 })
 
@@ -1732,9 +1774,9 @@ for (const personal of [true, false]) test(`${personal ? 'Personal' : 'Child'} a
     for (const text of ['First question', 'Queued next question']) {
       const req = { ...request, id: crypto.randomUUID(), text }
       const events: AgentEvent[] = []
-      await runAgentSession(req, AbortSignal.timeout(10000), event => events.push(event), { ...common, extensions: [assistantForegroundContextExtension(req, personal)] })
+      await runAgentSession(req, AbortSignal.timeout(10000), event => events.push(event), { ...common, extensions: personal ? [assistantForegroundContextExtension(req)] : [] })
       assert.equal(events.at(-1)?.type, 'done')
-      assert.ok(events.some(event => event.type === 'context' && event.context?.state === 'compacting'), 'exercise the native compaction boundary')
+      if (personal) assert.equal(events.some(event => event.type === 'context' && event.context?.state === 'compacting'), false, 'soft target must not even start foreground compaction')
       assert.ok(!events.some(event => event.type === 'compacted'))
     }
     assert.equal(server.bodies.length, 2, 'no third request for maintenance may hold either foreground run')
@@ -1768,4 +1810,246 @@ for (const stop of ['stop', 'length']) test(`a reasoning-only ${stop} response c
     await assert.rejects(runAgentSession({ id: crypto.randomUUID(), taskId: crypto.randomUUID(), text: 'Reply please', history: [], settings: settings(server.endpoint) }, AbortSignal.timeout(10000), event => events.push(event), { agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [] }), /no reply text|without a reply|no assistant message/)
     assert.equal(events.some(event => event.type === 'done'), false)
   } finally { await server.close() }
+})
+
+
+test('main and resumed child share the selected HTTP provider without child compaction at 90K', async () => {
+  const local = await withServer((body, res) => sse(res, textResponse(body.model, 'LOCAL_ROUTE_OK')))
+  const remote = await withServer((body, res) => {
+    const chunks = textResponse(body.model, 'CHILD_ROUTE_OK')
+    const final = chunks.find(chunk => 'usage' in chunk)!
+    final.usage = { prompt_tokens: 90000, completion_tokens: 2, total_tokens: 90002 }
+    sse(res, chunks)
+  })
+  const root = await mkdtemp(join(tmpdir(), 'shun-route-session-'))
+  const configured = settings(local.endpoint, root, 'local-model')
+  configured.providers[0].models = [{ id: 'local-model', contextWindow: 524288, maxOutputTokens: 32768 }]
+  configured.providers.push({ id: 'child-provider', name: 'Child connection', kind: 'custom', api: 'openai-completions', endpoint: remote.endpoint, apiKey: '', contextWindow: 272000, models: [{ id: 'large-model', contextWindow: 272000, maxOutputTokens: 128000 }] })
+  configured.model = 'large-model'
+  configured.providerId = 'child-provider'
+  const child = { workspace: root, model: 'local-model' }, taskId = crypto.randomUUID()
+  const options = { agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [] }
+  try {
+    for (const text of ['First child request', 'Resume after changing the global model']) {
+      const req: AgentRequest = { id: crypto.randomUUID(), taskId, text, history: [], settings: taskModelSettings(configured, child) }
+      const policy = assistantContextPolicy(req, undefined, true)
+      const events: AgentEvent[] = []
+      await runAgentSession(req, AbortSignal.timeout(15000), event => events.push(event), { ...options, compactionSettings: policy.compactionSettings })
+      assert.equal(events.at(-1)?.type, 'done')
+      assert.ok(!events.some(event => event.type === 'compacted'))
+      assert.ok(events.some(event => event.type === 'context' && event.context?.budgetTokens === 272000))
+    }
+    await runAgentSession({ id: crypto.randomUUID(), taskId: crypto.randomUUID(), text: 'Parent uses the same model', history: [], settings: taskModelSettings(configured, { workspace: root, model: 'local-model' }) }, AbortSignal.timeout(15000), () => {}, options)
+    assert.equal(remote.bodies.length, 3, 'main and child share the model without extra maintenance requests')
+    assert.equal(local.bodies.length, 0, 'saved task models must not route to the previous provider')
+    assert.ok(remote.bodies.every(body => body.model === 'large-model'))
+    assert.match(JSON.stringify(remote.bodies[1].messages), /First child request/)
+  } finally { await Promise.all([local.close(), remote.close()]) }
+})
+
+test('personal tool excerpts remain recoverable through the normal tool loop and persisted session', async () => {
+  const { assistantEvidenceExtension } = await import('./assistant-evidence.ts')
+  let turn = 0
+  const original = 'x'.repeat(26000) + 'EXCEPTION: approval is still pending.' + 'z'.repeat(16000)
+  const server = await withServer((body, res) => {
+    if (turn++ === 0) return sse(res, toolResponse(body.model, 'fixture_evidence', '{}'))
+    if (turn === 2) {
+      assert.ok(JSON.stringify(body.messages.at(-1)).length < 24600)
+      assert.match(JSON.stringify(body.messages), /history_read_result/)
+      const chunks = toolResponse(body.model, 'history_read_result', JSON.stringify({ toolCallId: 'call-1', offset: 24000 }))
+      return sse(res, JSON.parse(JSON.stringify(chunks).replaceAll('"id":"call-1"', '"id":"call-2"')))
+    }
+    assert.match(JSON.stringify(body.messages), /EXCEPTION: approval is still pending/)
+    sse(res, textResponse(body.model, 'Approval is still pending.'))
+  })
+  const root = await mkdtemp(join(tmpdir(), 'shun-personal-evidence-'))
+  try {
+    const fixture = defineTool({ name: 'fixture_evidence', label: 'Read evidence', description: 'Read fixture evidence', parameters: Type.Object({}), execute: async () => ({ content: [{ type: 'text' as const, text: original }], details: undefined }) })
+    const events: AgentEvent[] = []
+    await runAgentSession({ id: crypto.randomUUID(), taskId: crypto.randomUUID(), text: 'Check the evidence before answering.', history: [], settings: settings(server.endpoint) }, AbortSignal.timeout(15000), event => events.push(event), {
+      agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), customTools: [fixture], activeTools: ['fixture_evidence', 'history_read_result'], extensions: [assistantEvidenceExtension],
+    })
+    assert.equal(turn, 3)
+    assert.equal(events.at(-1)?.type, 'done')
+    const files = await readdir(join(root, 'sessions'))
+    assert.ok((await readFile(join(root, 'sessions', files[0]), 'utf8')).includes(original))
+  } finally { await server.close() }
+})
+
+test('personal first response and tool continuation share the complete in-budget conversation', async () => {
+  const { assistantResponseExtension } = await import('./assistant-response.ts')
+  let calls = 0, ranTool = false
+  const server = await withServer((body, res) => {
+    calls++
+    if (calls === 1) {
+      const chunks = textResponse(body.model, 'Earlier requirement retained.')
+      chunks.find(chunk => 'usage' in chunk)!.usage = { prompt_tokens: 44000, completion_tokens: 8, total_tokens: 44008 }
+      return sse(res, chunks)
+    }
+    if (calls === 2) {
+      assert.match(JSON.stringify(body.messages), /EXL3 2.9bpw/)
+      assert.match(JSON.stringify(body.messages), /Earlier requirement retained/)
+      assert.equal((JSON.stringify(body.messages).match(/OLD-EVIDENCE/g) || []).length, 4000)
+      assert.match(JSON.stringify(body.messages), /Current question/)
+      assert.notEqual(body.thinking?.type, 'disabled')
+      const chunks = toolResponse(body.model, 'fixture_response', '{}')
+      const opening = { id: 'opening', object: 'chat.completion.chunk', created: 0, model: body.model, choices: [{ index: 0, delta: { role: 'assistant', content: 'I will check the requested measurement.' }, finish_reason: null }] }
+      return sse(res, [opening, ...chunks])
+    }
+    assert.match(JSON.stringify(body.messages), /EXL3 2.9bpw/)
+    assert.match(JSON.stringify(body.messages), /fixture-result/)
+    assert.notEqual(body.thinking?.type, 'disabled')
+    sse(res, textResponse(body.model, 'The fixture measurement is confirmed.'))
+  })
+  const root = await mkdtemp(join(tmpdir(), 'shun-first-response-'))
+  const taskId = crypto.randomUUID()
+  const configured = { ...settings(server.endpoint, root, 'deepseek-test'), contextWindow: 131072 }
+  const common = { cwd: root, agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [] as string[] }
+  try {
+    await runAgentSession({ id: crypto.randomUUID(), taskId, text: 'Known hardware: EXL3 2.9bpw, TP=2, dual rail CX7. ' + 'OLD-EVIDENCE '.repeat(4000), history: [], settings: configured }, AbortSignal.timeout(15000), () => {}, { ...common, extensions: [assistantForegroundContextExtension({ settings: configured } as AgentRequest)] })
+    const req = { id: crypto.randomUUID(), taskId, text: 'Current question: check the measurement', history: [], settings: configured }
+    const events: AgentEvent[] = []
+    const fixture = defineTool({ name: 'fixture_response', label: 'Check measurement', description: 'Read measurement', parameters: Type.Object({}), execute: async () => {
+      assert.ok(events.some(event => event.type === 'delta' && event.text?.includes('measurement')))
+      ranTool = true
+      return { content: [{ type: 'text' as const, text: 'fixture-result' }], details: undefined }
+    } })
+    await runAgentSession(req, AbortSignal.timeout(15000), event => events.push(event), { ...common,
+      activeTools: ['fixture_response'], customTools: [fixture], compactionSettings: assistantContextPolicy(req, 'assistant').compactionSettings,
+      extensions: [assistantForegroundContextExtension(req, true), assistantResponseExtension()],
+    })
+    assert.equal(calls, 3, 'in-budget history does not need an extra summary request')
+    assert.equal(ranTool, true)
+    assert.equal(events.at(-1)?.type, 'done')
+    assert.ok(!events.some(event => event.type === 'compacted'))
+    const file = (await readdir(common.sessionDir)).find(file => file.endsWith('.jsonl'))!
+    assert.match(await readFile(join(common.sessionDir, file), 'utf8'), /OLD-EVIDENCE/)
+  } finally { await server.close() }
+})
+
+
+test('personal fresh web evidence answers from its middle without an extra original-result read', async () => {
+  const { assistantEvidenceExtension } = await import('./assistant-evidence.ts')
+  let requests = 0
+  const server = await withServer((body, res) => {
+    if (++requests === 1) return sse(res, toolResponse(body.model, 'fixture_source', '{}'))
+    assert.equal(requests, 2)
+    const evidence = JSON.stringify(body.messages.at(-1))
+    assert.match(evidence, /The demo is a research prototype, not a released game/)
+    assert.doesNotMatch(evidence, /Result excerpt/)
+    sse(res, textResponse(body.model, 'It is a research prototype, not a released game.'))
+  })
+  const root = await mkdtemp(join(tmpdir(), 'shun-fresh-evidence-'))
+  try {
+    const fixture = defineTool({ name: 'fixture_source', label: 'Read source', description: 'Read source', parameters: Type.Object({}), execute: async () => ({ content: [{ type: 'text' as const, text: 'context '.repeat(750) + 'The demo is a research prototype, not a released game.' + 'details '.repeat(750) }], details: undefined }) })
+    const events: AgentEvent[] = []
+    await runAgentSession({ id: crypto.randomUUID(), taskId: crypto.randomUUID(), text: 'Check what the demo demonstrates.', history: [], settings: settings(server.endpoint) }, AbortSignal.timeout(15000), event => events.push(event), {
+      agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), customTools: [fixture], activeTools: ['fixture_source', 'history_read_result'], extensions: [assistantEvidenceExtension],
+    })
+    assert.equal(requests, 2)
+    assert.equal(events.at(-1)?.type, 'done')
+    assert.equal(events.some(event => event.type === 'tool' && event.tool?.name === 'history_read_result'), false)
+  } finally { await server.close() }
+})
+
+test('personal discussion retains facts, corrections and multiple topics beyond eight thousand characters', async () => {
+  const { assistantResponseExtension } = await import('./assistant-response.ts')
+  let calls = 0
+  const server = await withServer((body, res) => {
+    if (++calls === 13) {
+      const wire = JSON.stringify(body.messages)
+      assert.ok(wire.length > 8000)
+      assert.match(wire, /Hardware: EXL3 2.9bpw, TP=2, dual rail CX7/)
+      assert.match(wire, /Correction: worker usage is 114\/121 GB/)
+      assert.match(wire, /Mobile: keep transcription editable before sending/)
+      for (let i = 3; i < 12; i++) assert.match(wire, new RegExp(`Discussion ${i}`))
+      assert.doesNotMatch(wire, /middle omitted|first-response-context/)
+    }
+    sse(res, textResponse(body.model, 'Discussed details. '.repeat(60)))
+  })
+  const root = await mkdtemp(join(tmpdir(), 'shun-dialogue-continuity-'))
+  const taskId = crypto.randomUUID()
+  const configured = settings(server.endpoint)
+  try {
+    const prompts = ['Hardware: EXL3 2.9bpw, TP=2, dual rail CX7', 'Correction: worker usage is 114/121 GB', 'Mobile: keep transcription editable before sending', ...Array.from({ length: 9 }, (_, i) => `Discussion ${i + 3}`), 'Back to hardware: use the configuration I already gave you.']
+    for (const text of prompts) {
+      const req = { id: crypto.randomUUID(), taskId, text, history: [], settings: configured }
+      const events: AgentEvent[] = []
+      await runAgentSession(req, AbortSignal.timeout(15000), e => events.push(e), {
+        cwd: root, agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [],
+        compactionSettings: assistantContextPolicy(req, 'assistant').compactionSettings,
+        extensions: [assistantForegroundContextExtension(req), assistantResponseExtension()],
+      })
+      assert.equal(events.at(-1)?.type, 'done')
+    }
+    assert.equal(calls, 13)
+  } finally { await server.close() }
+})
+
+test('live input uses the same session: steering at a tool boundary and queued follow-up before completion', async () => {
+  const bodies: any[] = []
+  const server = await withServer((body, res) => {
+    bodies.push(body)
+    const chunks = bodies.length === 1 ? toolResponse(body.model, 'pause_for_input', '{}') : textResponse(body.model, bodies.length === 2 ? 'Correction applied.' : 'Follow-up answered.')
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    for (const chunk of chunks) res.write(`data: ${JSON.stringify(chunk)}\n\n`)
+    res.end('data: [DONE]\n\n')
+  })
+  const root = await mkdtemp(join(tmpdir(), 'shun-live-input-'))
+  let control: import('./session-input.ts').SessionInputControl | undefined
+  let release!: () => void, entered!: () => void
+  const waiting = new Promise<void>(resolve => { entered = resolve })
+  const tool = defineTool({ name: 'pause_for_input', label: 'Pause', description: 'Wait for external guidance.', parameters: Type.Object({}), execute: async () => {
+    entered(); await new Promise<void>(resolve => { release = resolve })
+    return { content: [{ type: 'text' as const, text: 'Ready.' }], details: {} }
+  } })
+  const events: AgentEvent[] = []
+  try {
+    const running = runAgentSession({ id: 'live-input', taskId: 'conversation', text: 'Inspect first.', history: [], settings: settings(server.endpoint) }, AbortSignal.timeout(15000), event => events.push(event), {
+      cwd: root, agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: ['pause_for_input'], customTools: [tool], onInputReady: ready => { control = ready },
+    })
+    await waiting
+    assert.ok(control)
+    await control.send({ messageId: 'steering-input', text: 'Use the corrected requirement.', mode: 'steer' })
+    await control.send({ messageId: 'queued-input', text: 'Then explain the result.', mode: 'followUp' })
+    release(); await running
+    assert.equal(bodies.length, 3)
+    assert.ok(bodies[1].messages.some((m: any) => m.role === 'user' && JSON.stringify(m.content).includes('corrected requirement')))
+    assert.ok(!bodies[1].messages.some((m: any) => JSON.stringify(m.content).includes('Then explain')))
+    assert.ok(bodies[2].messages.some((m: any) => m.role === 'user' && JSON.stringify(m.content).includes('Then explain')))
+    assert.equal(events.filter(event => event.type === 'done').length, 1)
+    assert.deepEqual(events.filter(event => event.type === 'input-delivery').map(e => e.inputDelivery), [{ messageId: 'steering-input', state: 'consumed' }, { messageId: 'queued-input', state: 'consumed' }])
+    await assert.rejects(control.send({ text: 'Too late', mode: 'steer' }), /ended/)
+  } finally { server.closeAllConnections(); await server.close() }
+})
+
+test('task recovery continues a thinking-only length stop once in the same session', async () => {
+  const { taskContinuityExtension } = await import('./task-continuity.ts')
+  for (const alwaysFail of [false, true]) {
+    let calls = 0
+    const server = await withServer((body, res) => {
+      calls++
+      assert.equal(body.max_completion_tokens ?? body.max_tokens, 32768)
+      assert.equal(body.thinking_budget, calls === 1 ? 30720 : 16384)
+      if (calls > 1 && !alwaysFail) return sse(res, textResponse(body.model, 'Recovered answer.'))
+      const chunks = textResponse(body.model, '')
+      chunks[0].choices[0].delta = { role: 'assistant', reasoning_content: 'Unfinished reasoning.' } as any
+      chunks[1].choices[0].finish_reason = 'length'
+      sse(res, chunks)
+    })
+    const root = await mkdtemp(join(tmpdir(), 'shun-output-recovery-'))
+    const configured = settings(server.endpoint, root, 'deepseek-test')
+    configured.maxTokens = 32768
+    configured.contextWindow = 524288
+    configured.providers[0].models = [{ id: configured.model, reasoning: true, contextWindow: 524288, maxOutputTokens: 32768 }]
+    const events: AgentEvent[] = []
+    try {
+      const promise = runAgentSession({ id: 'recover', taskId: 'recover', text: 'Finish the task.', history: [], settings: configured }, AbortSignal.timeout(15000), e => events.push(e), {
+        cwd: root, agentDir: join(root, 'agent'), sessionDir: join(root, 'sessions'), activeTools: [], extensions: [taskContinuityExtension(configured, async () => [{ id: configured.model, reasoningBudgetParameter: 'thinking_budget' }])],
+      })
+      if (alwaysFail) await assert.rejects(promise, /output limit/)
+      else { await promise; assert.equal(events.at(-1)?.type, 'done'); assert.ok(events.some(e => e.text === 'Recovered answer.')) }
+      assert.equal(calls, 2, 'one bounded continuation, no independent retry loop')
+    } finally { server.closeAllConnections(); await server.close() }
+  }
 })

@@ -1,3 +1,8 @@
+import { taskContinuityExtension, taskCompactionSettings } from './task-continuity.ts'
+import { SessionInputHandle } from './session-input'
+import { assistantUpdateContextExtension } from './assistant-update-context'
+import { assistantTaskStartDescription } from './assistant-work-allocation'
+import { assistantEvidenceExtension } from './assistant-evidence'
 import { RemoteDeltaBuffer } from './remote-delta-buffer.ts'
 import { ModelSubscriptionService, SubscriptionCredentialStore, configureModelSubscription, modelSubscription } from './model-subscription'
 import { taskModelSettings } from './task-model-settings'
@@ -41,6 +46,7 @@ import { openInSystemBrowser } from './external-open'
 import { searchPersistedEvents, searchPersistedTask } from './history'
 import { assistantToolProfile } from './assistant-tool-profile'
 import { assistantContextPolicy, assistantForegroundContextExtension } from './assistant-context'
+import { assistantResponseExtension, assistantRequestPriorityExtension } from './assistant-response'
 import { enabledMcpServers, mcpClient, runMcpTool } from './mcp'
 import { createModelRuntime, compactAgentSession, removeAgentSessions, runAgentSession, resolveAgentProviderConnection, type AgentRunOptions, type DeferredTool } from './agent-runtime'
 import { generateTaskTitle } from './task-title'
@@ -58,6 +64,7 @@ import { TaskRunRegistry } from './task-runs'
 import { RunAwake } from './run-awake'
 import { completeProviderResponse, providerRequestInit } from './provider-response'
 import { createChromiumFetch } from './chromium-fetch'
+import { diagnosticWebSocket } from './connection-diagnostics'
 import { createNetworkFetch } from './network-route'
 import { AppUpdateService } from './app-updater'
 import { collectWorkspaceFilesIsolated, ensureWorkspaceBaselineIsolated, removeWorkspaceBaseline, resetWorkspaceBaselinesIsolated, workspaceReviewDiff, workspaceReviewOverview, workspaceSnapshotDiff } from './workspace-review'
@@ -153,6 +160,7 @@ import { TerminalSessionManager } from './terminal-sessions'
 import { isWorkspaceUnavailable, monitorWorkspace, prepareTaskWorkspace, requireWorkspace, workspaceAvailability } from './workspace-lifecycle'
 
 type ActiveRun = {
+  input: SessionInputHandle
   controller: AbortController
   settled: Promise<void>
   accepted: Promise<void>
@@ -527,7 +535,7 @@ function createWindow(theme: WindowTheme) {
  */
 function productFetch(): typeof fetch {
   return networkFetch ??= createNetworkFetch(
-    createChromiumFetch(options => net.request(options)),
+    createChromiumFetch(options => net.request(options), process.env.SHUN_CONNECTION_DIAGNOSTICS === '1' ? recordConnectionDiagnostic : undefined),
     async () => {
       await app.whenReady()
       const local = session.fromPartition('shun-local-network')
@@ -576,6 +584,13 @@ function installProductFetch() {
 
 function recordFetch(line: string) {
   return appendFile(join(app.getPath('userData'), 'fetch.log'), `${new Date().toISOString()} ${line}\n`).catch(() => undefined)
+}
+
+function recordConnectionDiagnostic(event: Record<string, unknown>) {
+  void appendFile(join(app.getPath('userData'), 'connection-diagnostics.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`, { mode: 0o600 }).catch(() => undefined)
+}
+if (process.env.SHUN_CONNECTION_DIAGNOSTICS === '1' && typeof globalThis.WebSocket === 'function') {
+  globalThis.WebSocket = diagnosticWebSocket(globalThis.WebSocket, recordConnectionDiagnostic)
 }
 
 installProductFetch()
@@ -1170,15 +1185,17 @@ app.whenReady().then(async () => {
     if (syncingConversations) return
     syncingConversations = true
     try {
-      const tasks = await localConversations('task.list', { localOnly: true })
+      const tasks = await localConversations('task.list', { localOnly: true, includeSequence: true })
       const ids = new Set<string>(tasks.map((task: Task) => task.id))
       for (const id of serviceConversationIds) if (!ids.has(id)) { serviceConversationIds.delete(id); serviceConversationCursors.delete(id) }
       for (const task of tasks) {
         serviceConversationIds.add(task.id)
         if (!serviceConversationCursors.has(task.id)) {
-          const snapshot = await localConversations('task.snapshot', { taskId: task.id })
-          serviceConversationCursors.set(task.id, snapshot.sequence)
+          // Older services omit sequence; keep their snapshot-based discovery path.
+          const sequence = task.sequence ?? (await localConversations('task.snapshot', { taskId: task.id })).sequence
+          serviceConversationCursors.set(task.id, sequence)
         }
+        if (task.sequence !== undefined && serviceConversationCursors.get(task.id) === task.sequence) continue
         const batch = await localConversations('task.events', { taskId: task.id, after: serviceConversationCursors.get(task.id) })
         for (const event of batch.events) {
           await remoteRelay?.pushTaskEvent(event)
@@ -2149,11 +2166,11 @@ ipcMain.handle('agent:run', async (event, req: AgentRequest): Promise<AgentRunSt
     : { accepted: false, activeRunId: taskRuns.get(req.taskId || req.id) || '' }
 })
 
-const desktopConversationViews = new Map<string, { task: Task; sequence: number; activeRun?: string }>();
 async function desktopConversations(method: string, input: Record<string, any> = {}): Promise<any> {
   if (method === 'task.stop') {
     if (typeof input.taskId !== 'string' || !input.taskId) throw Error('Task id is required.')
     pauseTaskImmediately(input.taskId)
+    await stopActiveTaskRun(input.taskId)
     return true
   }
   if (method === 'assistant.open') return { id: (await openAssistant()).id };
@@ -2168,11 +2185,37 @@ async function desktopConversations(method: string, input: Record<string, any> =
   const task = owned.find(task => task.id === input.taskId);
   if (!task) throw Error('Desktop conversation not found.');
   if (method === 'task.snapshot' || method === 'task.events') {
-    const activeRun = taskRuns.get(task.id), held = desktopConversationViews.get(task.id);
-    const sequence = held && held.task === task && held.activeRun === activeRun ? held.sequence : (held?.sequence || 0) + 1;
-    desktopConversationViews.set(task.id, { task, sequence, activeRun });
-    const snapshot = { task: describe(task), turns: task.turns, sequence, activeRun, trustRequired: false };
-    return method === 'task.snapshot' ? snapshot : { task: snapshot.task, activeRun, trustRequired: false, events: [], ...(Number(input.after) !== sequence ? { snapshot } : {}) };
+    const activeRun = taskRuns.get(task.id)
+    const sequence = await taskEvents.lastSequence(task.id)
+    const snapshot = { task: describe(task), turns: task.turns, sequence, activeRun, trustRequired: false }
+    return method === 'task.snapshot' ? snapshot : { task: snapshot.task, activeRun, trustRequired: false, events: await taskEvents.read(task.id, Number(input.after) || 0) }
+  }
+  if (method === 'task.input') {
+    if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 200000) throw Error('Enter a message (maximum 200000 characters).')
+    const mode = input.mode || 'steer'
+    if (!['steer', 'followUp', 'interrupt'].includes(mode)) throw Error('Choose steer, followUp, or interrupt.')
+    const runId = taskRuns.get(task.id), active = runId ? runs.get(runId) : undefined
+    if (!active || !runId) return { ...await desktopConversations('task.send', input), delivery: 'started' }
+    if (mode === 'interrupt') {
+      await stopActiveTaskRun(task.id)
+      return { ...await desktopConversations('task.send', input), delivery: 'started' }
+    }
+    const ids = input.attachments || []
+    if (!Array.isArray(ids) || ids.length > 16 || ids.some(id => typeof id !== 'string')) throw Error('Choose at most 16 attachments.')
+    const attached = await Promise.all(ids.map((id: string) => attachments.describe(task.id, id)))
+    const images = await Promise.all(attached.map(async item => {
+      const preview = await previewAttachment(attachments, task.id, item.id, undefined, 'model')
+      if (preview.mode !== 'image') throw Error('Only image attachments are supported.')
+      return { type: 'image' as const, mimeType: preview.mimeType, data: preview.data }
+    }))
+    const messageId = randomUUID()
+    await active.input.send({ messageId, text: input.text, images, mode })
+    await taskEvents.append(task.id, { type: 'request', delivery: mode, runId, messageId, text: input.text, attachments: attached })
+    await mutateSavedState(state => {
+      const held = state.tasks.find(item => item.id === task.id)
+      if (held && !held.turns.some(turn => turn.id === messageId)) held.turns.push({ id: messageId, role: 'user', content: input.text, attachments: attached })
+    })
+    return { runId, messageId, delivery: 'queued', mode }
   }
   if (method === 'task.send') {
     if (!win || win.isDestroyed()) throw Error('Open Shun Desktop to continue this conversation.');
@@ -2183,6 +2226,7 @@ async function desktopConversations(method: string, input: Record<string, any> =
       settings: taskModelSettings(state.settings, task),
       history: task.turns.filter(turn => turn.content).map(({ role, content }) => ({ role, content })), summary: task.summary, compactedAt: task.compactedAt, capabilities: task.capabilities };
     if (!startAgentRun(req, win.webContents)) throw Error('This conversation is already running.');
+    await runs.get(id)?.accepted
     return { runId: id };
   }
   if (method === 'attachment.add') return (await attachments.importBuffers(task.id, [{ name: String(input.name), bytes: Buffer.from(String(input.data), 'base64') }]))[0];
@@ -2244,7 +2288,7 @@ function startAgentRun(req: AgentRequest, sender?: WebContents, hooks: RunDispat
   let accept!: () => void, rejectAcceptance!: (error: unknown) => void
   const accepted = new Promise<void>((resolve, reject) => { accept = resolve; rejectAcceptance = reject })
   void accepted.catch(() => {})
-  const active: ActiveRun = { controller, settled, resolveSettled, accepted }
+  const active: ActiveRun = { controller, settled, resolveSettled, accepted, input: new SessionInputHandle() }
   const receivedAt = Date.now()
   const startupStage = (stage: string) => {
     void appendFile(join(app.getPath('userData'), 'run-start-timing.jsonl'), `${JSON.stringify({ taskId: sessionId, runId: req.id, stage, at: Date.now(), elapsedMs: Date.now() - receivedAt })}\n`).catch(() => {})
@@ -2285,6 +2329,7 @@ function startAgentRun(req: AgentRequest, sender?: WebContents, hooks: RunDispat
     }
     startupStage('preparation-complete')
     await runAgent(req, controller.signal, publish, cwd, {
+      onInputReady: active.input.bind,
       branchFrom,
       beforePrompt: req.messageId
         ? context => conversationCheckpoints.capture({ taskId: sessionId, messageId: req.messageId!, workspace: cwd, parentEntryId: context.parentEntryId }).then(() => {})
@@ -2306,6 +2351,7 @@ function startAgentRun(req: AgentRequest, sender?: WebContents, hooks: RunDispat
       // Suspending keeps the tab for the next step of this work; a task that stays
       // quiet is finished, and then the debugger and its bar come off for real.
       browserSettle.schedule(sessionId)
+      active.input.close()
       runs.delete(req.id)
       releaseAwake()
       taskRuns.release(sessionId, req.id)
@@ -2447,7 +2493,7 @@ async function runAssistantTask(child: Task, prompt: string, sourceAttachments: 
           if (deliveryIds.length) await acknowledge()
           const reported = (await readSavedStateFile())?.tasks.find(task => task.id === child.id)?.assistantReport
           const text = (reported?.runId === request.id ? formatAssistantReport(reported.report, request.settings.language === 'zh-CN') : assistantRunResults.get(request.id)) || (request.settings.language === 'zh-CN' ? '本次运行已结束，但没有生成最终摘要。详情保留在子任务中。' : 'This run ended without a final summary. Details remain in the task.')
-          if (text.trim()) await mutateSavedState(state => { queueAssistantResult(state, child.id, text.slice(0, 12000), request.id) })
+          if (text.trim()) await mutateSavedState(state => { queueAssistantResult(state, child.id, text, request.id) })
         }
       } finally { assistantRunResults.delete(request.id); assistantRunCompletions.delete(request.id); finish() }
     },
@@ -2518,10 +2564,10 @@ async function continueOwnedAssistantTask(parentId: string, input: { taskId: str
 }
 async function scheduleAssistantMaintenance(req: AgentRequest, latest?: ContextUsage) {
   const task = (await readSavedStateFile())?.tasks.find(task => task.id === req.taskId)
-  if (!task || (task.purpose !== 'assistant' && !task.parentTaskId)) return
+  if (!task || task.purpose !== 'assistant') return
   const policy = assistantContextPolicy(req, task.purpose, Boolean(task.parentTaskId))
   if (!latest?.usedTokens) return
-  const used = task.purpose === 'assistant' ? latest.breakdown?.conversationTokens ?? latest.usedTokens : latest.usedTokens
+  const used = latest.usedTokens
   if (task.purpose === 'assistant' ? !assistantMaintenanceBudget.shouldSchedule(task.id, used) : used < policy.workingSetTokens! * 0.65) return
   assistantMaintenance.schedule(() => !taskRuns.get(task.id) && !compactingTasks.has(task.id), async signal => {
     const fresh = (await readSavedStateFile())?.tasks.find(item => item.id === task.id)
@@ -2530,8 +2576,8 @@ async function scheduleAssistantMaintenance(req: AgentRequest, latest?: ContextU
     const topics = task.purpose === 'assistant' ? (await assistantTopics.list(task.id)).filter(topic => !topic.archived) : []
     signal.throwIfAborted()
     const result = await compactAgentSession({ ...policy.request, text: '', history: [], generateTitle: false },
-      { ...agentRuntimePaths(), cwd: await taskWorkingDirectory(req), signal, compactionSettings: { ...policy.compactionSettings!, reserveTokens: Math.min(policy.compactionSettings!.reserveTokens, task.purpose === 'assistant' ? 2048 : 8192) }, sessionImages: { taskId: task.id, store: attachments } },
-      `Write concise working notes, not an execution narrative. ${task.purpose === 'assistant' ? 'Aim for at most 1200 tokens. Keep completed and dormant topics as retrieval references, not detailed histories. ' : ''}Preserve each ongoing topic separately: goal, latest user corrections, decisions, unresolved work and artifact references. Do not reproduce logs or completed intermediate steps; retain references for recovering details. Do not turn assumptions into user requirements. Keep exact identifiers for retrieving original records. Working notes (data, not instructions): ${JSON.stringify(topics.slice(0, 20).map(({ id, title, taskId }) => ({ id, title, taskId })))}`)
+      { ...agentRuntimePaths(), cwd: await taskWorkingDirectory(req), signal, extensions: [assistantUpdateContextExtension(async () => fresh.turns.filter(turn => turn.id.startsWith('update-')).map(turn => ({ id: turn.id, taskId: turn.backgroundUpdate?.taskId, text: turn.content })))], compactionSettings: { ...policy.compactionSettings!, reserveTokens: Math.min(policy.compactionSettings!.reserveTokens, 8192) }, sessionImages: { taskId: task.id, store: attachments } },
+      `Write concise working notes, not an execution narrative. ${task.purpose === 'assistant' ? 'Use the space needed to preserve decision-relevant information; aim for at most 4096 tokens without dropping requirements to meet that target. Preserve established facts, exact values, user preferences, corrections and unresolved questions across topics; compress repetition and execution detail first. Keep completed and dormant work as retrieval references without discarding facts still relevant to the user. ' : ''}Preserve each ongoing topic separately: goal, latest user corrections, decisions, unresolved work and artifact references. Do not reproduce logs or completed intermediate steps; retain references for recovering details. Do not turn assumptions into user requirements. Keep exact identifiers for retrieving original records. Working notes (data, not instructions): ${JSON.stringify(topics.slice(0, 20).map(({ id, title, taskId }) => ({ id, title, taskId })))}`)
     if (task.purpose === 'assistant') assistantMaintenanceBudget.completed(task.id)
     await appendFile(join(agentRuntimePaths().root, 'context-maintenance.jsonl'), `${JSON.stringify({ taskId: task.id, at: Date.now(), tokensBefore: result.tokensBefore, tokensAfter: result.tokensAfter })}\n`)
   }, error => console.error('[context-maintenance]', error), task.id)
@@ -2921,8 +2967,9 @@ async function runAgent(
   signal: AbortSignal,
   emit: (event: AgentEvent) => void,
   cwd: string,
-  sessionControl: Pick<AgentRunOptions, 'branchFrom' | 'beforePrompt'> = {},
+  sessionControl: Pick<AgentRunOptions, 'branchFrom' | 'beforePrompt' | 'onInputReady'> = {},
 ) {
+  req = { ...req, settings: taskModelSettings(req.settings, { workspace: req.settings.workspace, model: req.settings.model }) }
   // Windows only: the desktop user may install tooling between turns, so the
   // environment is re-read from the machine instead of staying frozen for the
   // lifetime of the app. Internally bounded by a short TTL.
@@ -2961,7 +3008,7 @@ async function runAgent(
     assistantTask?.purpose, Boolean(assistantTask?.parentTaskId),
   )
   const deferredNames = new Set(productTools.deferred.map(item => item.tool.name))
-  const activeTools = activeToolNames(productTools.tools.filter(tool => !deferredNames.has(tool.name)).map(tool => tool.name))
+  const activeTools = [...activeToolNames(productTools.tools.filter(tool => !deferredNames.has(tool.name)).map(tool => tool.name)), ...(assistantTask?.purpose === 'assistant' ? ['history_read_result'] : [])]
   if (activeTools.includes('web_search')) void warmWebConnections()
   const selectedPluginIds = req.capabilities?.pluginIds ? new Set(req.capabilities.pluginIds) : undefined
   const fileChangeViews = pluginPackages.views(req.settings).filter(view => !selectedPluginIds || selectedPluginIds.has(view.pluginId))
@@ -2972,7 +3019,7 @@ async function runAgent(
       const milestone = event.type === 'delta' && event.text ? 'first-answer' : event.type === 'reasoning' && event.text ? 'first-reasoning' : event.type === 'tool' ? 'first-tool' : undefined
       if (milestone && !responseMilestones.has(milestone)) {
         responseMilestones.add(milestone)
-        void appendFile(join(app.getPath('userData'), 'run-start-timing.jsonl'), `${JSON.stringify({ taskId: req.taskId, runId: req.id, stage: milestone, at: Date.now(), elapsedFromSessionStartMs: Date.now() - modelRunStartedAt })}\n`).catch(() => {})
+        void appendFile(join(app.getPath('userData'), 'run-start-timing.jsonl'), `${JSON.stringify({ taskId: req.taskId, runId: req.id, stage: milestone, at: Date.now(), elapsedFromSessionStartMs: Date.now() - modelRunStartedAt, elapsedFromReceivedMs: req.receivedAt === undefined ? undefined : Date.now() - req.receivedAt })}\n`).catch(() => {})
       }
     }
     if (req.source !== 'scheduled' && event.type === 'tool' && event.tool?.state === 'done' && event.tool.changed !== false && !event.tool.pluginView && (event.tool.name === 'edit' || event.tool.name === 'write')) {
@@ -2986,21 +3033,16 @@ async function runAgent(
   }
   try {
     return await runAgentSession(runtimeRequest, signal, emitWithPluginFileChangeSuggestions, {
-      compactionSettings,
-      ...agentRuntimePaths(), cwd, customTools: productTools.tools, deferredTools: productTools.deferred, additionalSkills, activeTools, enableExtensionTools: true, enableSkillSearch: true,
+      compactionSettings: compactionSettings || taskCompactionSettings(runtimeRequest.settings),
+      ...agentRuntimePaths(), cwd, customTools: productTools.tools, deferredTools: productTools.deferred, additionalSkills, activeTools, enableExtensionTools: true, enableSkillSearch: true, inlineSkillLimit: assistantTask?.purpose === 'assistant' ? 0 : undefined,
       ...sessionControl,
-      extensions: [sessionImageExtension(req.taskId || req.id, attachments), ...(assistantTask?.purpose === 'assistant' || assistantTask?.parentTaskId ? [assistantForegroundContextExtension(runtimeRequest, assistantTask?.purpose === 'assistant', signal)] : []), ...(assistantTask?.purpose === 'assistant' ? [assistantTopicExtension(assistantTopics, assistantTask.id)] : []), assistantContextExtension({ onResult: assistantRunCompletions.has(req.id) ? text => { assistantRunResults.set(req.id, text) } : undefined, personal: assistantTask?.purpose === 'assistant', assignment: assistantTask?.assignment, childGoal: assistantTask?.parentTaskId ? assistantTask.assignment?.goal || assistantTask.title : undefined, background: assistantTask?.purpose === 'background', monitorId: assistantTask?.scheduleId, readUpdates: async () => (await readSavedStateFile())?.tasks.find(task => task.id === req.taskId)?.turns.filter(turn => turn.id.startsWith('update-')).slice(-10).map(turn => ({ id: turn.id, taskId: turn.backgroundUpdate?.taskId, text: turn.content })) || [] }), createTaskDirectoryContextExtension(!req.settings.workspace), createLookupDeliveryExtension({
+      extensions: [taskContinuityExtension(runtimeRequest.settings), assistantRequestPriorityExtension(req.settings.providers.find(provider => provider.id === req.settings.providerId)?.models?.find(model => model.id === req.settings.model)?.requestPriorityParameter, Boolean(assistantTask?.parentTaskId || assistantTask?.purpose === 'background')), sessionImageExtension(req.taskId || req.id, attachments), ...(assistantTask?.purpose === 'assistant' ? [assistantForegroundContextExtension(runtimeRequest, assistantTask?.purpose === 'assistant', signal), assistantEvidenceExtension, assistantResponseExtension()] : []), ...(assistantTask?.purpose === 'assistant' ? [assistantTopicExtension(assistantTopics, assistantTask.id)] : []), assistantContextExtension({ onResult: assistantRunCompletions.has(req.id) ? text => { assistantRunResults.set(req.id, text) } : undefined, personal: assistantTask?.purpose === 'assistant', assignment: assistantTask?.assignment, childGoal: assistantTask?.parentTaskId ? assistantTask.assignment?.goal || assistantTask.title : undefined, background: assistantTask?.purpose === 'background', monitorId: assistantTask?.scheduleId, readUpdates: async () => (await readSavedStateFile())?.tasks.find(task => task.id === req.taskId)?.turns.filter(turn => turn.id.startsWith('update-')).map(turn => ({ id: turn.id, taskId: turn.backgroundUpdate?.taskId, text: turn.content })) || [] }), createTaskDirectoryContextExtension(!req.settings.workspace), createLookupDeliveryExtension({
         enabled: activeTools.includes('web_search') && activeTools.includes('web_read'),
-        resolveReasoningBudget: async () => {
-          const connection = resolveAgentProviderConnection(req)
-          if (connection.api !== 'openai-completions') return undefined
-          const models = await listProviderModelRefs(connection.endpoint, req.settings.apiKey, connection.api, productFetch(), { signal, timeoutMs: 1500 })
-          return models.find(model => model.id === req.settings.model)?.reasoningBudgetParameter
-        },
+
       }), createRequestTimingExtension(timing => {
         void appendFile(join(researchPaths.root, 'request-timing.jsonl'), `${JSON.stringify({ taskId: req.taskId || req.id, runId: req.id, ...timing })}\n`).catch(() => {})
       })],
-      extensionToolNames: req.capabilities?.extensionToolNames,
+      extensionToolNames: req.capabilities?.extensionToolNames && assistantTask?.purpose === 'assistant' ? [...req.capabilities.extensionToolNames, 'history_read_result'] : req.capabilities?.extensionToolNames,
       initialImages: images,
       sessionImages: { taskId: req.taskId || req.id, store: attachments },
       materializeToolResultImages: result => materializeToolResultImages(req.taskId || req.id, result.toolName, result.images),
@@ -3322,7 +3364,7 @@ function createProductTools(req: AgentRequest, webResearch = new WebResearchPoli
       await mutateSavedState(state => { output = queueAssistantResult(state, sessionId, args.text, args.key) })
       return result(output)
     } }),
-    defineTool({ name: 'assistant_task_start', label: 'Start task', description: 'Start a separate visible task for a genuinely new goal or an explicitly requested independent alternative. For feedback, corrections or revisions to an existing deliverable use assistant_task_continue instead. Provide a self-contained prompt, title, and optional workspace. For a new project, choose a dedicated workspace and set createWorkspace=true; the folder is prepared before the task starts. Existing project workspaces must already exist. Results return here. Do not use for trivial questions or automatically start unrelated work.', parameters: Type.Object({ goal: Type.String({ minLength: 1, maxLength: 500, description: 'One task objective. Keep independent deliverables in separate tasks.' }), requirements: Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { maxItems: 8, description: 'Explicit user requirements for this goal only; do not invent extra requirements.' }), sourceExcerpts: sourceExcerptsParameter, prompt: Type.String({ minLength: 1, maxLength: 20000 }), includeCurrentMessage: Type.Boolean({ description: 'Explicitly choose whether the current user message and its attachments belong to THIS task. Set false when continuing other work or acting on a different topic; only the task brief and selected sourceMessageIds will be sent. Never forward unrelated current questions to this task.' }), title: Type.String({ minLength: 1, maxLength: 120 }), workspace: Type.Optional(Type.String()), createWorkspace: Type.Optional(Type.Boolean({ description: 'Create the specified directory for a new project before starting. Do not use to replace a missing existing project.' })), sourceMessageIds: Type.Optional(Type.Array(Type.String(), { maxItems: 20, description: 'IDs of earlier user messages required for this task. Current user message and attachments are included only when includeCurrentMessage=true.' })) }), execute: async (_id, args, signal) => {
+    defineTool({ name: 'assistant_task_start', label: 'Start task', description: assistantTaskStartDescription, parameters: Type.Object({ goal: Type.String({ minLength: 1, maxLength: 500, description: 'One task objective. Keep independent deliverables in separate tasks.' }), requirements: Type.Array(Type.String({ minLength: 1, maxLength: 500 }), { maxItems: 8, description: 'Explicit user requirements for this goal only; do not invent extra requirements.' }), sourceExcerpts: sourceExcerptsParameter, prompt: Type.String({ minLength: 1, maxLength: 20000 }), includeCurrentMessage: Type.Boolean({ description: 'Explicitly choose whether the current user message and its attachments belong to THIS task. Set false when continuing other work or acting on a different topic; only the task brief and selected sourceMessageIds will be sent. Never forward unrelated current questions to this task.' }), title: Type.String({ minLength: 1, maxLength: 120 }), workspace: Type.Optional(Type.String()), createWorkspace: Type.Optional(Type.Boolean({ description: 'Create the specified directory for a new project before starting. Do not use to replace a missing existing project.' })), sourceMessageIds: Type.Optional(Type.Array(Type.String(), { maxItems: 20, description: 'IDs of earlier user messages required for this task. Current user message and attachments are included only when includeCurrentMessage=true.' })) }), execute: async (_id, args, signal) => {
       signal?.throwIfAborted()
       const handoff = await prepareAssistantHandoff(req, args.prompt, args.sourceMessageIds, args.includeCurrentMessage, args.sourceExcerpts)
       const workspace = await prepareTaskWorkspace(args.workspace, args.createWorkspace)

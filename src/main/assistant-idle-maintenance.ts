@@ -1,3 +1,5 @@
+import { ASSISTANT_WORKING_SET_TOKENS } from './assistant-context.ts'
+
 type MaintenanceJob = { cancelled?: boolean; ready: () => boolean; work: (signal: AbortSignal) => Promise<void>; onError: (error: unknown) => void }
 
 /** One idle job globally; foreground work cancels it before accessing any session. */
@@ -6,7 +8,7 @@ export class AssistantIdleMaintenance {
   private active?: { key: string; job: MaintenanceJob; controller: AbortController; settled: Promise<void> }
   private pending = new Map<string, MaintenanceJob>()
   private idleMs: number
-  constructor(idleMs = 15_000) { this.idleMs = idleMs }
+  constructor(idleMs = 60_000) { this.idleMs = idleMs }
   schedule(ready: () => boolean, work: (signal: AbortSignal) => Promise<void>, onError: (error: unknown) => void, key = 'default') {
     this.pending.set(key, { ready, work, onError })
     this.arm()
@@ -53,8 +55,8 @@ export class AssistantMaintenanceBudget {
   shouldSchedule(taskId: string, tokens: number, now = Date.now()) {
     const previous = this.recent.get(taskId)
     if (previous) previous.baseline = Math.min(previous.baseline ?? tokens, tokens)
-    if (tokens < 24_576) return false
-    if (!previous || tokens >= 32_768) return true
-    return now - previous.finishedAt >= 60_000 && tokens - previous.baseline! >= 4096
+    if (tokens < ASSISTANT_WORKING_SET_TOKENS * 7 / 8) return false
+    if (!previous) return true
+    return now - previous.finishedAt >= 60_000 && tokens - previous.baseline! >= ASSISTANT_WORKING_SET_TOKENS / 8
   }
 }

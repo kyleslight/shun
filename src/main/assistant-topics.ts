@@ -70,7 +70,7 @@ export function assistantTopicExtension(store: AssistantTopicStore, ownerId: str
       if (entries.some(entry => entry.type === 'custom_message' && entry.customType === 'shun.topic-index' && (entry.details as { generation?: string })?.generation === generation)) return
       const topics = (await store.list(ownerId)).filter(topic => !topic.archived)
       if (!topics.length) return
-      let remaining = 12000
+      let remaining = 6000
       const notes = topics.slice(0, 20).map(({ id, title, taskId, revision, state }) => {
         const include = state.length <= remaining
         if (include) remaining -= state.length

@@ -566,6 +566,11 @@ test('offline controllers suppress text frames and reconnect restores streaming'
     const baseline = remote.relay.stats().hostFrames
     for (let i = 2; i < 1002; i++) await remote.host.pushTaskEvent(taskEvent(i))
     await new Promise(resolve => setTimeout(resolve, 30))
+    for (let i = 0; i < 1000; i++) {
+      await remote.host.pushTaskEvent({ taskId: 'task_1', seq: 2000 + i, at: Date.now(), payload: {
+        type: 'agent', runId: 'run_1', event: { id: 'run_1', type: 'reasoning', text: 'thinking' },
+      } })
+    }
     assert.equal(remote.relay.stats().hostFrames, baseline)
     await remote.host.pushTaskEvent(otherTaskRunEvent(1001))
     await until(() => remote.relay.stats().hostFrames === baseline + 1, 'non-stream event remains eligible while offline')
@@ -589,6 +594,9 @@ test('background watch list keeps completion and approval notifications while su
     await until(() => remote.commands.includes('task.watch'), 'background watch declaration')
     await remote.client.request(desktop.id, 'tasks.list')
     await remote.host.pushTaskEvent(taskEvent(1))
+    for (let seq = 100; seq < 1100; seq++) await remote.host.pushTaskEvent({ taskId: 'task_1', seq, at: Date.now(), payload: {
+      type: 'agent', runId: 'run_1', event: { id: 'run_1', type: 'reasoning', text: 'thinking' },
+    } })
     await remote.host.pushTaskEvent({ taskId: 'task_1', seq: 2, at: Date.now(), payload: {
       type: 'agent', runId: 'run_1', event: { id: 'run_1', type: 'done' },
     } })
@@ -598,6 +606,7 @@ test('background watch list keeps completion and approval notifications while su
     await until(() => remote.batches.flatMap(batch => batch.events).some(event => event.type === 'approval.request'), 'approval notification')
     const events = remote.batches.flatMap(batch => batch.events)
     assert.ok(events.some(event => event.type === 'run.finished'))
+    assert.ok(events.every(event => event.type !== 'turn.patch' && event.type !== 'invalidate'))
     assert.ok(!events.some(event => event.type === 'turn.delta'))
     assert.deepEqual(await remote.client.request(desktop.id, 'tasks.list'), [])
   } finally { await remote.stop() }

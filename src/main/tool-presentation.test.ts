@@ -436,3 +436,13 @@ test('historical evidence has a readable canonical presentation instead of an op
   assert.equal(presentation?.kind,'web')
   assert.doesNotMatch(presentation?.detail||'',/opaque-id/)
 })
+
+
+test('original tool result reads have meaningful titles and no internal identifiers', () => {
+  for (const [state, title] of [['running', 'Reading original result'], ['done', 'Read original result'], ['error', 'Original result read failed']] as const) {
+    const presentation = productToolPresentation({ name: 'history_read_result', input: '{"toolCallId":"opaque-id","offset":12000}', state })
+    assert.equal(presentation?.title, title)
+    assert.equal(presentation?.detail, 'This conversation')
+    assert.doesNotMatch(JSON.stringify(presentation), /opaque-id|history_read_result/)
+  }
+})

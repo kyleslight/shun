@@ -1,3 +1,5 @@
+import type { AgentEvent } from '../shared.ts'
+
 /** Coalesce text before durable sequence numbers are assigned. */
 export class RemoteDeltaBuffer {
   #pending = new Map<string, { taskId: string; runId: string; text: string }>()
@@ -60,5 +62,31 @@ export class RemoteDeltaBuffer {
     if (!pending) return
     this.#pending.delete(key)
     this.emit(pending.taskId, pending.runId, pending.text)
+  }
+}
+
+/** Product event pacing, before durable sequence allocation. The transcript is untouched. */
+export class TaskStreamBuffer {
+  private kind = new Map<string, 'delta' | 'reasoning'>()
+  private buffer: RemoteDeltaBuffer
+  private emit: (event: AgentEvent) => void
+  constructor(emit: (event: AgentEvent) => void) {
+    this.emit = emit
+    this.buffer = new RemoteDeltaBuffer((_task, runId, text) => {
+      this.emit({ id: runId, type: this.kind.get(runId) || 'delta', text })
+    })
+  }
+  push(event: AgentEvent) {
+    const previous = this.kind.get(event.id)
+    const streaming = event.type === 'delta' || event.type === 'reasoning'
+    if (!streaming || previous !== event.type) this.flush(event.id)
+    if (event.type === 'delta' || event.type === 'reasoning') {
+      this.kind.set(event.id, event.type)
+      this.buffer.push(event.id, event.id, event.text || '')
+    } else this.emit(event)
+  }
+  flush(runId: string) {
+    this.buffer.flush(runId, runId)
+    this.kind.delete(runId)
   }
 }

@@ -3,10 +3,16 @@ import type { ClientRequest, ClientRequestConstructorOptions, IncomingMessage } 
 
 /** Chromium transport with a guarded response boundary. Native callback errors
  * must reject the request rather than escape the promise and strand its caller. */
-export function createChromiumFetch(request: (options: ClientRequestConstructorOptions) => ClientRequest): typeof fetch {
+export function createChromiumFetch(request: (options: ClientRequestConstructorOptions) => ClientRequest, observe?: (event: Record<string, unknown>) => void): typeof fetch {
   return (async (input: string | URL | Request, init?: RequestInit) => {
     const source = new Request(input, init)
     source.signal.throwIfAborted()
+    const started = Date.now(), id = crypto.randomUUID()
+    const report = (event: string, fields: Record<string, unknown> = {}) => {
+      try { observe?.({ id, transport: 'http', event, elapsedMs: Date.now() - started, ...fields }) } catch {}
+    }
+    const target = new URL(source.url)
+    report('request', { host: target.hostname, path: target.pathname, method: source.method, requestBytes: typeof init?.body === 'string' ? Buffer.byteLength(init.body) : ArrayBuffer.isView(init?.body) ? init.body.byteLength : undefined })
     return new Promise<Response>((resolve, reject) => {
       const origin = source.headers.get('origin') || undefined
       const transport = request({ url: source.url, method: source.method, origin,
@@ -18,18 +24,20 @@ export function createChromiumFetch(request: (options: ClientRequestConstructorO
       const cleanup = () => source.signal.removeEventListener('abort', abort)
       const fail = (error: unknown) => {
         if (finished) return
+        report('error', { error: error instanceof Error ? error.message : String(error) })
         finished = true
         cleanup()
         reject(error)
         incoming?.destroy(error instanceof Error ? error : Error(String(error)))
         transport.abort()
       }
-      const abort = () => fail(source.signal.reason || new DOMException('The request was cancelled.', 'AbortError'))
+      const abort = () => { report('caller_abort'); fail(source.signal.reason || new DOMException('The request was cancelled.', 'AbortError')) }
       source.signal.addEventListener('abort', abort, { once: true })
       transport.on('error', fail)
       transport.on('redirect', (_status, _method, url) => { finalUrl = url })
       transport.on('response', (response: IncomingMessage) => {
         if (finished) return
+        report('headers', { status: response.statusCode })
         try {
           if (!Number.isInteger(response.statusCode) || response.statusCode < 200 || response.statusCode > 599)
             throw Error(`Network response has an invalid status (${response.statusCode}).`)
@@ -38,8 +46,9 @@ export function createChromiumFetch(request: (options: ClientRequestConstructorO
             if (value !== undefined) for (const entry of Array.isArray(value) ? value : [value]) headers.append(key, entry)
           incoming = response as unknown as Readable
           incoming.on('error', fail)
-          incoming.once('end', () => { finished = true; cleanup() })
+          incoming.once('end', () => { report('end'); finished = true; cleanup() })
           incoming.once('close', () => {
+            report('close', { finished })
             cleanup()
             if (!finished) { finished = true; transport.abort() }
           })

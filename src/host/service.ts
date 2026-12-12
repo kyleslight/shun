@@ -1,3 +1,6 @@
+import { TaskStreamBuffer } from '../main/remote-delta-buffer.ts'
+import { taskContinuityExtension, taskCompactionSettings } from '../main/task-continuity.ts'
+import { SessionInputHandle } from '../main/session-input.ts'
 import { generateTaskTitle, taskTitleFromMessage } from '../main/task-title.ts'
 import { recentConversations } from '../conversation-list.ts'
 import { modelLimits } from '../provider-settings.ts'
@@ -42,13 +45,14 @@ export class ShunHostService {
   readonly runs = new TaskRunRegistry()
   private state!: HostState
   private writes: Promise<unknown> = Promise.resolve()
-  private active = new Map<string, { controller: AbortController; settled: Promise<void> }>()
+  private active = new Map<string, { controller: AbortController; settled: Promise<void>; input: SessionInputHandle }>()
   private closing = false
   private titleJobs = new Set<Promise<void>>()
   private readonly providerStore: ProviderSettingsStore
   private readonly desktop?: HostCall
   private readonly titleGenerator: typeof generateTaskTitle
   private readonly runner: Runner
+  private readonly committedSequences = new Map<string, number>()
   private readonly tails = new Map<string, TaskEventEnvelope[]>()
 
   constructor(home?: string, runner: Runner = runAgentSession, desktop?: HostCall, titleGenerator = generateTaskTitle) {
@@ -60,6 +64,7 @@ export class ShunHostService {
     this.providerStore = new ProviderSettingsStore(providerSettingsPath(this.paths.root), home && !process.env.SHUN_USER_DATA ? undefined : desktopStatePath())
     this.events = new TaskEventStore(join(this.paths.serviceRoot, 'events'))
     this.events.subscribe(event => {
+      this.committedSequences.set(event.taskId, event.seq)
       const tail = this.tails.get(event.taskId) || []
       tail.push(event)
       if (tail.length > 2000) tail.splice(0, tail.length - 2000)
@@ -84,6 +89,7 @@ export class ShunHostService {
     // unfinished projections interrupted; the existing session remains resumable.
     for (const task of this.state.tasks) {
       const snapshot = await this.snapshot(task.id)
+      this.committedSequences.set(task.id, snapshot.sequence)
       task.hasMessages = snapshot.turns.some(turn => turn.role === 'user')
       const last = snapshot.turns.at(-1)
       if (last?.role === 'assistant' && !last.completedAt) await this.events.append(task.id, {
@@ -231,7 +237,15 @@ export class ShunHostService {
       await this.persist()
       return this.configuration()
     }
-    if (method === 'task.list') return recentConversations(this.state.tasks.filter(task => task.hasMessages).map(task => ({ ...task, activeRun: this.runs.get(task.id) })))
+    if (method === 'task.list') {
+      const tasks = recentConversations(this.state.tasks.filter(task => task.hasMessages))
+      const settings = input.includeLimits ? await this.providerStore.sync(providerSettings(this.state.settings)) : undefined
+      return tasks.map(task => ({
+        ...task, activeRun: this.runs.get(task.id),
+        ...(input.includeSequence ? { sequence: this.committedSequences.get(task.id) ?? 0 } : {}),
+        ...(settings ? modelLimits(settings, task.providerId, task.model) : {}),
+      }))
+    }
     if (method === 'task.create') {
       const workspace = input.workspace === '' ? '' : resolve(text(input.workspace, 'Workspace'))
       if (workspace && !(await stat(workspace)).isDirectory()) throw Error('Workspace must be a directory.')
@@ -263,6 +277,7 @@ export class ShunHostService {
       new ProjectTrustStore(this.paths.agentDir).set(this.workingDirectory(task), input.trusted)
       return true
     }
+    if (method === 'task.input') return this.input(input)
     if (method === 'task.send') return this.send(input)
     if (method === 'task.stop') {
       const task = this.task(input.taskId)
@@ -282,6 +297,7 @@ export class ShunHostService {
       this.state.tasks = this.state.tasks.filter(item => item.id !== task.id)
       await this.persist()
       await Promise.all([this.attachments.removeTask(task.id), this.events.remove(task.id), removeAgentSessions(task.id, this.paths.sessionDir)])
+      this.committedSequences.delete(task.id)
       this.tails.delete(task.id)
       this.background.discardSession(task.id)
       return true
@@ -309,6 +325,32 @@ export class ShunHostService {
     throw Error('This Shun service does not support that operation. Update Shun and reconnect.')
   }
 
+  private async input(input: Record<string, any>) {
+    const task = this.task(input.taskId)
+    const message = typeof input.text === 'string' ? input.text.trim() : ''
+    const ids = input.attachments || []
+    if (!Array.isArray(ids) || ids.length > 16 || ids.some(id => typeof id !== 'string')) throw Error('Choose at most 16 attachments.')
+    if ((!message && !ids.length) || message.length > 200000) throw Error('Enter a message or attach an image (maximum 200000 characters).')
+    const mode = input.mode || 'steer'
+    if (!['steer', 'followUp', 'interrupt'].includes(mode)) throw Error('Choose steer, followUp, or interrupt.')
+    const active = this.active.get(task.id), runId = this.runs.get(task.id)
+    if (!active || !runId) return { ...await this.send(input), delivery: 'started' }
+    if (mode === 'interrupt') {
+      active.controller.abort(); await active.settled
+      return { ...await this.send(input), delivery: 'started' }
+    }
+    const attached = await Promise.all(ids.map(id => this.attachments.describe(task.id, id)))
+    const images = await Promise.all(attached.map(async item => {
+      const preview = await previewAttachment(this.attachments, task.id, item.id, undefined, 'model')
+      if (preview.mode !== 'image') throw Error('Only image attachments are supported.')
+      return { type: 'image' as const, mimeType: preview.mimeType, data: preview.data }
+    }))
+    const messageId = randomUUID()
+    await active.input.send({ messageId, text: message, images, mode })
+    await this.events.append(task.id, { type: 'request', delivery: mode, runId, messageId, text: message, attachments: attached })
+    return { runId, messageId, delivery: 'queued', mode }
+  }
+
   private async send(input: Record<string, any>) {
     const task = this.task(input.taskId)
     const message = typeof input.text === 'string' ? input.text.trim() : ''
@@ -329,7 +371,8 @@ export class ShunHostService {
     const settings: Settings = { ...structuredClone(this.state.settings), providerId: provider.id, endpoint: provider.endpoint, apiKey: provider.apiKey, model: task.model, ...modelLimits(this.state.settings, task.providerId, task.model), workspace: task.workspace }
     let finish!: () => void
     const settled = new Promise<void>(resolve => { finish = resolve })
-    this.active.set(task.id, { controller, settled })
+    const liveInput = new SessionInputHandle()
+    this.active.set(task.id, { controller, settled, input: liveInput })
     let eventWrites: Promise<unknown> = Promise.resolve()
     const append = (payload: TaskProductEvent) => {
       const next = eventWrites.then(() => this.events.append(task.id, payload))
@@ -338,9 +381,12 @@ export class ShunHostService {
     }
     let product: Awaited<ReturnType<typeof connectProductCapabilities>> | undefined
     let terminalEvent = false
+    const stream = new TaskStreamBuffer(event => {
+      void append({ type: 'agent', runId, event }).catch(() => controller.abort())
+    })
     const emit = (event: AgentEvent) => {
       if (['done', 'error', 'cancelled'].includes(event.type)) terminalEvent = true
-      void append({ type: 'agent', runId, event }).catch(() => controller.abort())
+      stream.push(event)
     }
     try {
       const attached = await Promise.all(ids.map(id => this.attachments.describe(task.id, id)))
@@ -394,7 +440,7 @@ export class ShunHostService {
       void (async () => {
         try {
           await this.runner(request, controller.signal, emit, {
-            ...this.paths, cwd, customTools: tools, activeTools: [...new Set(activeTools)], initialImages: images,
+            ...this.paths, cwd, extensions: [taskContinuityExtension(settings)], compactionSettings: taskCompactionSettings(settings), onInputReady: liveInput.bind, customTools: tools, activeTools: [...new Set(activeTools)], initialImages: images,
             enableSkillSearch: true, enableExtensionTools: true, deferredTools: deferred, additionalSkills: [...(product?.skills || []), ...packages.skills],
             resolveProjectTrust: async () => new ProjectTrustStore(this.paths.agentDir).get(cwd) === true,
           })
@@ -402,9 +448,10 @@ export class ShunHostService {
         } catch (error) {
           emit({ id: runId, type: controller.signal.aborted ? 'cancelled' : 'error', text: controller.signal.aborted ? undefined : formatProviderFailure(error, settings.language, settings.apiKey) })
         } finally {
+          stream.flush(runId)
           await product?.close().catch(() => {})
           try { await eventWrites } catch { /* A disk failure stops this run and is surfaced on the next read/write. */ }
-          this.runs.release(task.id, runId); this.active.delete(task.id)
+          liveInput.close(); this.runs.release(task.id, runId); this.active.delete(task.id)
           task.lastActivityAt = task.updatedAt = Date.now()
           try { await this.persist() } finally { finish() }
         }
@@ -412,7 +459,7 @@ export class ShunHostService {
       return { runId }
     } catch (error) {
       await product?.close().catch(() => {})
-      this.runs.release(task.id, runId); this.active.delete(task.id); finish()
+      liveInput.close(); this.runs.release(task.id, runId); this.active.delete(task.id); finish()
       throw error
     }
   }
