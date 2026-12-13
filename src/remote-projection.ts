@@ -194,8 +194,11 @@ function remoteTurnPage(task: Task, beforeTurnId?: string, requestedLimit?: numb
  */
 export const REMOTE_DELTA_EVENT = 'turn.delta'
 
-export function remoteTaskEvent(envelope: TaskEventEnvelope) {
+export function remoteTaskEvent(envelope: TaskEventEnvelope | (Omit<TaskEventEnvelope, 'payload'> & { payload: { type: 'checkpoint' } })) {
   const base = { seq: envelope.seq, taskId: envelope.taskId, timestamp: envelope.at }
+  // Internal checkpoints advance the cursor without changing any visible fields.
+  // An invalidation here would leave a gap immediately before run.finished.
+  if (envelope.payload.type === 'checkpoint') return { ...base, type: 'task.patch', payload: {} }
   if (envelope.payload.type === 'remote') {
     const event = envelope.payload.event
     if (event.kind === 'queue.snapshot') return { ...base, type: 'queue.snapshot', payload: { items: event.items.slice(0, MAX_REMOTE_QUEUE_ITEMS).map(remoteQueueItem) } }

@@ -1,0 +1,51 @@
+name: Native desktop binaries
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    env:
+      SHUN_DESKTOP_VERSION: ${{ inputs.version }}
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            packages/desktop
+            packages/native
+          cache-on-failure: true
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libxcb-xinput-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shape0-dev libx11-xcb-dev libxi-dev libvulkan-dev libasound2-dev libssl-dev libclang-dev libgtk-3-dev libxdo-dev xvfb mesa-vulkan-drivers
+      - run: cargo build --locked --release --manifest-path packages/desktop/Cargo.toml
+      - run: cargo build --locked --release --manifest-path packages/native/Cargo.toml
+      - shell: bash
+        run: |
+          set -eu
+          mkdir native
+          cp packages/desktop/target/release/shun-desktop${{ runner.os == 'Windows' && '.exe' || '' }} native/
+          cp packages/native/target/release/shun${{ runner.os == 'Windows' && '.exe' || '' }} native/
+          native/shun --version | grep -F "Shun $SHUN_DESKTOP_VERSION"
+          echo "$SHUN_DESKTOP_VERSION" > native/VERSION
+          git rev-parse HEAD > native/REVISION
+          cd native && sha256sum shun* > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ runner.os }}
+          path: native/*
+          if-no-files-found: error

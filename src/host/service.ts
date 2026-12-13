@@ -9,7 +9,7 @@ import { chmod, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promise
 import { join, resolve } from 'node:path'
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from '@earendil-works/pi-coding-agent'
 import { removeAgentSessions, runAgentSession, type AgentRunOptions } from '../main/agent-runtime.ts'
-import { AttachmentStore } from '../main/attachments.ts'
+import { attachmentManifest, AttachmentStore } from '../main/attachments.ts'
 import { previewAttachment } from '../main/attachment-preview.ts'
 import { TaskEventStore } from '../main/task-events.ts'
 import { TaskRunRegistry } from '../main/task-runs.ts'
@@ -25,7 +25,7 @@ import { createHostClient } from './transport.ts'
 import { hostPackageCapabilities } from './package-capabilities.ts'
 import { applyDefaultPluginInstallations } from '../shared.ts'
 import { HostBrowserPreview } from './browser-preview.ts'
-import { hostTools } from './tools.ts'
+import { hostAttachmentTools, hostTools } from './tools.ts'
 import { ProviderSettingsStore, desktopStatePath, providerSettings, providerSettingsPath } from './provider-settings.ts'
 
 type Runner = (request: AgentRequest, signal: AbortSignal, emit: (event: AgentEvent) => void, options: AgentRunOptions) => Promise<unknown>
@@ -125,7 +125,7 @@ export class ShunHostService {
   }
 
   private configuration() {
-    return { providers: this.state.settings.providers.map(({ apiKey, ...provider }) => ({ ...provider, hasKey: Boolean(apiKey) })), providerId: this.state.settings.providerId, model: this.state.settings.model }
+    return { contextWindow: this.state.settings.contextWindow, maxTokens: this.state.settings.maxTokens, providers: this.state.settings.providers.map(({ apiKey, ...provider }) => ({ ...provider, hasKey: Boolean(apiKey) })), providerId: this.state.settings.providerId, model: this.state.settings.model }
   }
 
   async snapshot(id: string): Promise<HostSnapshot> {
@@ -165,8 +165,8 @@ export class ShunHostService {
     }
     if (sharedDesktop && method === 'task.list' && !input.localOnly) {
       const local = await this.dispatch(method, input)
-      const remote = await desktop!('conversation.task.list').catch(() => [])
-      return recentConversations([...local, ...remote.filter((task: HostTask) => !this.state.tasks.some(item => item.id === task.id))])
+      const remote = await desktop!('conversation.task.list', { includeArchived: input.includeArchived === true }).catch(() => [])
+      return recentConversations([...local, ...remote.filter((task: HostTask) => !this.state.tasks.some(item => item.id === task.id))], input.includeArchived === true)
     }
     if (sharedDesktop && typeof input.taskId === 'string' && !this.state.tasks.some(task => task.id === input.taskId)) {
       return desktop!(`conversation.${method}`, input)
@@ -238,7 +238,7 @@ export class ShunHostService {
       return this.configuration()
     }
     if (method === 'task.list') {
-      const tasks = recentConversations(this.state.tasks.filter(task => task.hasMessages))
+      const tasks = recentConversations(this.state.tasks.filter(task => task.hasMessages), input.includeArchived === true)
       const settings = input.includeLimits ? await this.providerStore.sync(providerSettings(this.state.settings)) : undefined
       return tasks.map(task => ({
         ...task, activeRun: this.runs.get(task.id),
@@ -286,6 +286,13 @@ export class ShunHostService {
       await active?.settled
       return true
     }
+    if (method === 'task.archive' || method === 'task.restore') {
+      const task = this.task(input.taskId)
+      task.archivedAt = method === 'task.archive' ? Date.now() : undefined
+      task.updatedAt = Date.now()
+      await this.persist()
+      return true
+    }
     if (method === 'task.rename') {
       const task = this.task(input.taskId)
       task.title = text(input.title, 'Title', 160)
@@ -330,7 +337,7 @@ export class ShunHostService {
     const message = typeof input.text === 'string' ? input.text.trim() : ''
     const ids = input.attachments || []
     if (!Array.isArray(ids) || ids.length > 16 || ids.some(id => typeof id !== 'string')) throw Error('Choose at most 16 attachments.')
-    if ((!message && !ids.length) || message.length > 200000) throw Error('Enter a message or attach an image (maximum 200000 characters).')
+    if ((!message && !ids.length) || message.length > 200000) throw Error('Enter a message or attach a file (maximum 200000 characters).')
     const mode = input.mode || 'steer'
     if (!['steer', 'followUp', 'interrupt'].includes(mode)) throw Error('Choose steer, followUp, or interrupt.')
     const active = this.active.get(task.id), runId = this.runs.get(task.id)
@@ -340,13 +347,13 @@ export class ShunHostService {
       return { ...await this.send(input), delivery: 'started' }
     }
     const attached = await Promise.all(ids.map(id => this.attachments.describe(task.id, id)))
-    const images = await Promise.all(attached.map(async item => {
+    const images = await Promise.all(attached.filter(item => item.kind === 'image').map(async item => {
       const preview = await previewAttachment(this.attachments, task.id, item.id, undefined, 'model')
       if (preview.mode !== 'image') throw Error('Only image attachments are supported.')
       return { type: 'image' as const, mimeType: preview.mimeType, data: preview.data }
     }))
     const messageId = randomUUID()
-    await active.input.send({ messageId, text: message, images, mode })
+    await active.input.send({ messageId, text: message + attachmentManifest(attached.filter(item => item.kind !== 'image')), images, mode })
     await this.events.append(task.id, { type: 'request', delivery: mode, runId, messageId, text: message, attachments: attached })
     return { runId, messageId, delivery: 'queued', mode }
   }
@@ -356,7 +363,7 @@ export class ShunHostService {
     const message = typeof input.text === 'string' ? input.text.trim() : ''
     const ids = input.attachments ?? []
     if (!Array.isArray(ids) || ids.length > 16 || ids.some(id => typeof id !== 'string')) throw Error('Choose at most 16 attachments.')
-    if ((!message && !ids.length) || message.length > 200_000) throw Error('Enter a message or attach an image (maximum 200000 characters).')
+    if ((!message && !ids.length) || message.length > 200_000) throw Error('Enter a message or attach a file (maximum 200000 characters).')
     if (this.trustRequired(task)) throw Error('Choose whether to trust project configuration before starting this task.')
     const provider = this.provider(task.providerId)
     if (!task.model) throw Error('Choose a model first.')
@@ -390,8 +397,7 @@ export class ShunHostService {
     }
     try {
       const attached = await Promise.all(ids.map(id => this.attachments.describe(task.id, id)))
-      if (attached.some(item => item.kind !== 'image')) throw Error('This version accepts image attachments. Use workspace read tools for other files.')
-      const images = await Promise.all(attached.map(async item => {
+      const images = await Promise.all(attached.filter(item => item.kind === 'image').map(async item => {
         const preview = await previewAttachment(this.attachments, task.id, item.id, undefined, 'model')
         if (preview.mode !== 'image') throw Error(`Cannot prepare image: ${item.name}`)
         return { type: 'image' as const, mimeType: preview.mimeType, data: preview.data }
@@ -401,7 +407,7 @@ export class ShunHostService {
       task.lastActivityAt = task.updatedAt = Date.now()
       const needsTitle = !task.hasMessages && task.title === 'New task'
       task.hasMessages = true
-      if (needsTitle) task.title = taskTitleFromMessage(message) || 'Image conversation'
+      if (needsTitle) task.title = taskTitleFromMessage(message) || attached[0]?.name || 'New task'
       await this.persist()
       const cwd = this.workingDirectory(task)
       if (!process.env.SHUN_HOME || process.env.SHUN_USER_DATA) {
@@ -416,6 +422,13 @@ export class ShunHostService {
       settings.plugins = packages.configuration.plugins
       settings.skills = packages.configuration.skills
       const localTools = hostTools({ ...task, workspace: cwd }, runId, this.background)
+      const uploads = hostAttachmentTools(this.attachments, task.id, cwd)
+      const uploadNames = new Set(uploads.map(tool => tool.name))
+      if (product) {
+        product.tools = product.tools.filter(tool => !uploadNames.has(tool.name))
+        product.deferred = product.deferred.filter(item => !uploadNames.has(item.tool.name))
+      }
+      localTools.push(...uploads)
       localTools.push(...packages.tools.filter(tool => !product?.tools.some(item => item.name === tool.name)))
       const previewEnabled = applyDefaultPluginInstallations(packages.configuration).plugins.some(item => item.id === 'browser-preview' && item.enabled !== false)
       const previewTools = previewEnabled ? this.preview.tools(task.id) : []
@@ -439,7 +452,8 @@ export class ShunHostService {
       }
       void (async () => {
         try {
-          await this.runner(request, controller.signal, emit, {
+          const documents = attached.filter(item => item.kind !== 'image')
+          await this.runner(documents.length ? { ...request, text: message + attachmentManifest(documents) } : request, controller.signal, emit, {
             ...this.paths, cwd, extensions: [taskContinuityExtension(settings)], compactionSettings: taskCompactionSettings(settings), onInputReady: liveInput.bind, customTools: tools, activeTools: [...new Set(activeTools)], initialImages: images,
             enableSkillSearch: true, enableExtensionTools: true, deferredTools: deferred, additionalSkills: [...(product?.skills || []), ...packages.skills],
             resolveProjectTrust: async () => new ProjectTrustStore(this.paths.agentDir).get(cwd) === true,

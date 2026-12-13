@@ -4,7 +4,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent'
 const directTools = new Set([
   'memory_search', 'memory_update', 'topic_read', 'topic_update', 'history_search',
   'assistant_task_start', 'assistant_task_continue', 'assistant_task_read',
-  'web_search', 'web_read', 'web_history_read',
+  'web_search', 'web_read', 'web_history_read', 'research_fanout',
 ])
 
 /** The personal surface is explicit product configuration, independent of message content.

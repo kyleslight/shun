@@ -24,15 +24,13 @@
   "description": "A desktop coding harness for capable models running on consumer GPUs.",
   "author": "Shun",
   "type": "module",
-  "main": "./out/main/index.js",
   "scripts": {
-    "dev": "node scripts/prepare-terminal-runtime.mjs && node scripts/build-ios-simulator-driver.mjs && node scripts/build-desktop-driver.mjs --host-only && node scripts/dev.mjs",
-    "build": "node scripts/prepare-terminal-runtime.mjs && node scripts/build-ios-simulator-driver.mjs && node scripts/build-desktop-driver.mjs && electron-vite build",
-    "postinstall": "node scripts/prepare-terminal-runtime.mjs",
-    "dist:mac": "pnpm build && electron-builder --mac dmg --arm64",
+    "dev": "pnpm build && pnpm preview",
+    "build": "node packages/desktop/build-macos.mjs",
+    "dist:mac": "pnpm build && node packages/desktop/package-update.mjs && hdiutil create -srcfolder \"packages/desktop/target/Shun Native.app\" -volname Shun -format UDZO \"release/Shun-$(node -p \"require('./package.json').version\")-$(uname -m).dmg\"",
     "package:all": "node scripts/release-local.mjs --build-only",
     "release:publish": "node scripts/release-local.mjs",
-    "preview": "electron-vite preview",
+    "preview": "open \"packages/desktop/target/Shun Native.app\"",
     "registry:catalog": "node --experimental-strip-types scripts/build-registry-catalog.mjs",
     "registry:serve": "node --experimental-strip-types scripts/registry-local-server.mjs",
     "registry:dev": "wrangler dev --config registry/wrangler.toml --local",
@@ -57,24 +55,20 @@
     "sites:deploy": "node sites/scripts/ensure-domain.mjs && wrangler deploy --config sites/wrangler.toml",
     "sites:dev": "wrangler dev --config sites/wrangler.toml --local",
     "build:cli": "node scripts/build-cli.mjs",
-    "cli": "pnpm build:cli && node packages/shun/bin/shun.mjs",
-    "test:host": "node --experimental-strip-types --test src/host/*.test.ts src/cli/*.test.ts",
+    "cli": "pnpm build:cli && packages/shun/bin/shun",
+    "test:host": "cargo test --locked --manifest-path packages/native/Cargo.toml && pnpm build:cli && node --test scripts/native-runtime.test.mjs",
     "package:cli": "pnpm build:cli && node scripts/package-cli.mjs",
-    "smoke:host-interface": "pnpm build:cli && node --experimental-strip-types scripts/cli-onboarding-smoke.mjs && electron-vite build && node --experimental-strip-types scripts/host-interface-smoke.mjs"
+    "smoke:host-interface": "pnpm test:host && node --experimental-strip-types --test scripts/desktop-bridge.test.mjs scripts/desktop-terminal.test.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "0.84.2",
-    "@earendil-works/pi-ai": "0.84.2",
-    "@earendil-works/pi-coding-agent": "0.84.2",
-    "@earendil-works/pi-tui": "0.84.2",
     "@napi-rs/canvas": "1.0.6",
     "@puppeteer/browsers": "^3.2.6",
     "@xterm/addon-fit": "0.11.0",
+    "@xterm/headless": "6.0.0",
     "@xterm/xterm": "6.0.0",
     "croner": "10.0.1",
     "defuddle": "0.19.2",
     "diff": "^9.0.0",
-    "electron-updater": "6.8.9",
     "fflate": "0.8.2",
     "https-proxy-agent": "7.0.6",
     "immer": "10.1.1",
@@ -105,9 +99,6 @@
     "@types/qrcode": "^1.5.6",
     "@types/ws": "8.18.1",
     "dompurify": "^3.4.13",
-    "electron": "^43.4.0",
-    "electron-builder": "^26.15.3",
-    "electron-vite": "^5.0.0",
     "highlight.js": "^11.12.0",
     "katex": "0.16.47",
     "lucide-preact": "^1.31.0",
@@ -119,160 +110,6 @@
     "typescript": "^7.0.2",
     "vite": "^7.3.6",
     "wrangler": "^4.131.1"
-  },
-  "build": {
-    "appId": "com.shun.harness",
-    "productName": "Shun",
-    "npmRebuild": false,
-    "asar": true,
-    "asarUnpack": [
-      "node_modules/node-pty/**/*"
-    ],
-    "electronLanguages": [
-      "en-US",
-      "zh-CN"
-    ],
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "kyleslight",
-        "repo": "shun"
-      }
-    ],
-    "directories": {
-      "output": "release"
-    },
-    "extraResources": [
-      {
-        "from": "resources/browser-use-extension",
-        "to": "browser-use-extension"
-      },
-      {
-        "from": "build/ios-simulator-driver",
-        "to": "ios-simulator-driver"
-      },
-      {
-        "from": "resources/plugins",
-        "to": "plugins"
-      }
-    ],
-    "files": [
-      "out/**/*",
-      "resources/**/*",
-      "skills/shun-plugin-development/**/*",
-      "skills/shun-presentations/**/*",
-      "package.json"
-    ],
-    "mac": {
-      "extraResources": [
-        {
-          "from": "build/desktop-driver",
-          "to": "desktop-driver"
-        }
-      ],
-      "category": "public.app-category.developer-tools",
-      "icon": "resources/app-icon.icns",
-      "hardenedRuntime": true,
-      "extendInfo": {
-        "NSLocalNetworkUsageDescription": "Shun connects to model services and devices on your local network."
-      },
-      "files": [
-        "out/**/*",
-        "resources/**/*",
-        "skills/shun-plugin-development/**/*",
-        "skills/shun-presentations/**/*",
-        "package.json",
-        "!node_modules/@mariozechner/clipboard-!(darwin-arm64)/**/*",
-        "!node_modules/@napi-rs/canvas-!(darwin-arm64)/**/*"
-      ],
-      "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "arm64"
-          ]
-        },
-        {
-          "target": "zip",
-          "arch": [
-            "arm64"
-          ]
-        }
-      ]
-    },
-    "dmg": {
-      "title": "Shun ${version}",
-      "artifactName": "Shun-${version}-${arch}.${ext}"
-    },
-    "win": {
-      "extraResources": [
-        {
-          "from": "build/desktop-driver-win32-x64.exe",
-          "to": "desktop-driver.exe"
-        }
-      ],
-      "icon": "resources/app-icon.png",
-      "files": [
-        "out/**/*",
-        "resources/**/*",
-        "skills/shun-plugin-development/**/*",
-        "skills/shun-presentations/**/*",
-        "package.json",
-        "!node_modules/@mariozechner/clipboard-!(win32-x64-msvc)/**/*",
-        "!node_modules/@napi-rs/canvas-!(win32-x64-msvc)/**/*"
-      ],
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "artifactName": "Shun-Setup-${version}-${arch}.${ext}"
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
-    },
-    "linux": {
-      "extraResources": [
-        {
-          "from": "build/desktop-driver-linux-x64",
-          "to": "desktop-driver"
-        }
-      ],
-      "icon": "resources/app-icon.png",
-      "category": "Development",
-      "maintainer": "Shun",
-      "syncDesktopName": true,
-      "files": [
-        "out/**/*",
-        "resources/**/*",
-        "skills/shun-plugin-development/**/*",
-        "skills/shun-presentations/**/*",
-        "package.json",
-        "!node_modules/@mariozechner/clipboard-!(linux-x64-gnu)/**/*",
-        "!node_modules/@napi-rs/canvas-!(linux-x64-gnu)/**/*"
-      ],
-      "target": [
-        {
-          "target": "AppImage",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "deb",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "artifactName": "Shun-${version}-${arch}.${ext}"
-    }
   },
   "license": "MIT"
 }

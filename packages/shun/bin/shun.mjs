@@ -1,7 +1,6 @@
 #!/usr/bin/env node
-const [major, minor] = process.versions.node.split('.').map(Number)
-if (major < 22 || (major === 22 && minor < 19)) {
-  console.error('Shun requires Node.js 22.19 or newer. Use the standalone installer if Node.js is not installed.')
-  process.exit(1)
-}
-await import('../dist/cli.js')
+// Compatibility for source-tree scripts. npm installs the executable directly.
+import {execve} from 'node:process'
+import {fileURLToPath} from 'node:url'
+const exe=fileURLToPath(new URL('./shun',import.meta.url))
+execve(exe,[exe,...process.argv.slice(2)],process.env)

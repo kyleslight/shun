@@ -117,11 +117,13 @@ function patternFor(needle: string) {
  * palette will actually show pay for an excerpt.
  */
 export function taskSearchMatches(tasks: Task[], query: string, runningTasks: RunningTasks, limit = 9): TaskSearchResult[] {
-  const candidates = sortTasksForSidebar(
-    // The palette lists started tasks only, and never an archived one.
-    tasks.filter(task => task.turns.length > 0 && !task.archivedAt),
-    runningTasks,
-  );
+  return searchStartedTasks(tasks.filter(task => task.turns.length > 0), query, runningTasks, limit);
+}
+
+// The desktop task list already excludes unsent tasks, including for rows
+// whose transcript has not yet arrived.
+export function searchStartedTasks(tasks: Task[], query: string, runningTasks: RunningTasks, limit = 9): TaskSearchResult[] {
+  const candidates = sortTasksForSidebar(tasks.filter(task => !task.archivedAt), runningTasks);
   const needle = query.trim();
   if (!needle) return candidates.slice(0, limit).map(task => ({ task }));
   const pattern = patternFor(needle);

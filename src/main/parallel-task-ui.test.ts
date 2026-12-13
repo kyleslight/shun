@@ -1,3 +1,4 @@
+import { sidebarTaskPageSize } from '../renderer/src/sidebar-task-order.ts'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
@@ -347,8 +348,8 @@ test('sidebar task groups reveal bounded pages without hiding a selected older t
     readFile(new URL('../renderer/src/task-tree.css', import.meta.url), 'utf8'),
   ])
 
-  assert.match(app, /const recentsTaskPageSize = 50,\n  workspaceTaskPageSize = 5;/)
-  assert.match(app, /function sidebarTaskPageSize\(workspace: string\) \{ return workspace \? workspaceTaskPageSize : recentsTaskPageSize; \}/)
+  assert.equal(sidebarTaskPageSize(""), 50)
+  assert.equal(sidebarTaskPageSize("/project"), 5)
   assert.match(app, /groupTasks = group\.tasks\.slice\(0, groupLimit\)/)
   assert.match(app, /\(current\[limitKey\] \|\| pageSize\) \+ pageSize/)
   assert.match(app, /revealSidebarTask\(next\)/)
@@ -501,7 +502,7 @@ test('provider settings do not claim connectivity without a real probe', async (
   assert.doesNotMatch(panel, /onInput=\{\(event\) => editModel\(model\.id, "(?:contextWindow|maxOutputTokens)"/)
   assert.match(app, /class="deployment-select-control"[\s\S]*<ChevronDown aria-hidden="true"/)
   assert.match(css, /\.deployment-select-control select\{[^}]*appearance:none/)
-  assert.match(app, /compactProviderModelMenu\(providerModels/)
+  assert.match(await readFile(new URL('../conversation-display.ts', import.meta.url), 'utf8'), /compactProviderModelMenu\(providerModels/)
   assert.match(app, /class=\{`model-more/)
   assert.match(app, /class="model-picker-history"/)
   assert.match(app, /discoverLocalModels = active && \["ollama", "lmstudio", "vllm", "llamacpp"\]/)
@@ -709,7 +710,7 @@ test('scheduled task controls stay bounded and use one polished product picker l
     readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8'),
     readFile(new URL('../renderer/src/schedule-page.css', import.meta.url), 'utf8'),
   ])
-  const editor = app.slice(app.indexOf('function ScheduleEditor'), app.indexOf('function scheduleDraft'))
+  const editor = app.slice(app.indexOf('function ScheduleEditor'), app.indexOf('function scheduleStatus'))
   const taskPicker = app.slice(app.indexOf('function ScheduleTaskPicker'), app.indexOf('function scheduleTaskLocation'))
 
   assert.doesNotMatch(editor, /<select/)
@@ -1176,7 +1177,8 @@ test('activity summaries remove repeated workspace prefixes and surface verifica
 })
 
 test('web research summaries name the action and keep the concrete query visible', async () => {
-  const app = await readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8')
+  const app = await readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8') +
+    await readFile(new URL('../renderer/src/activity-display.ts', import.meta.url), 'utf8')
   assert.match(app, /reading \? "正在读取网页" : "正在搜索网页"/)
   assert.match(app, /reading \? "Reading web page" : "Searching web"/)
   assert.match(app, /: "已搜索网页"[\s\S]*: "Searched web"[\s\S]*detail,/)
@@ -1223,7 +1225,8 @@ test('a research fan-out reports its lines while it runs, instead of one blurred
 })
 
 test('plugin discovery and Cloudflare groups use product language without raw discovery fallbacks', async () => {
-  const app = await readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8')
+  const app = await readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8') +
+    await readFile(new URL('../renderer/src/activity-display.ts', import.meta.url), 'utf8')
   assert.match(app, /pluginDiscoveryOnly[\s\S]*已准备插件工具[\s\S]*Prepared plugin tools/)
   assert.match(app, /cloudflareOnly[\s\S]*已查询 Cloudflare[\s\S]*Queried Cloudflare/)
   assert.match(app, /tool\.name === "plugin_tool_search"[\s\S]*\? ""/)

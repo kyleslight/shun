@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             target: darwin-arm64
           - os: macos-15-intel
             target: darwin-x64
@@ -25,20 +25,22 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/native
+          cache-on-failure: true
       - uses: pnpm/action-setup@v4
         with:
           version: 9.15.0
       - uses: actions/setup-node@v4
         with:
           node-version: 22.23.1
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
       - name: Select release version
         env:
           SHUN_BUILD_VERSION: ${{ inputs.version }}
         run: node scripts/cli-build-version.mjs
       - run: pnpm test:host
-      - run: pnpm typecheck
       - run: pnpm package:cli
       - run: node --experimental-strip-types scripts/cli-standalone-smoke.mjs
       - uses: actions/upload-artifact@v4

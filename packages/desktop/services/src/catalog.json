@@ -1,0 +1,170 @@
+[
+  {
+    "name": "OpenAI",
+    "logo": "openai",
+    "endpoint": "https://api.openai.com/v1",
+    "api": "openai-responses",
+    "model": "gpt-5.6",
+    "group": "cloud"
+  },
+  {
+    "name": "Anthropic",
+    "logo": "anthropic",
+    "endpoint": "https://api.anthropic.com",
+    "api": "anthropic-messages",
+    "model": "claude-sonnet-5",
+    "group": "cloud"
+  },
+  {
+    "name": "Google Gemini",
+    "logo": "google",
+    "endpoint": "https://generativelanguage.googleapis.com/v1beta",
+    "api": "google-generative-ai",
+    "model": "gemini-3.6-flash",
+    "group": "cloud"
+  },
+  {
+    "name": "xAI · Grok",
+    "logo": "xai",
+    "endpoint": "https://api.x.ai/v1",
+    "api": "openai-completions",
+    "model": "grok-4.6",
+    "group": "cloud"
+  },
+  {
+    "name": "Xiaomi MiMo",
+    "logo": "xiaomi",
+    "endpoint": "https://api.xiaomimimo.com/v1",
+    "api": "openai-completions",
+    "model": "mimo-v2.5",
+    "group": "more"
+  },
+  {
+    "name": "Xiaomi MiMo Token Plan",
+    "logo": "xiaomi",
+    "endpoint": "https://api.xiaomimimo.com/v1",
+    "api": "openai-completions",
+    "model": "mimo-v2.5",
+    "group": "more"
+  },
+  {
+    "name": "Zhipu AI (China)",
+    "logo": "zai",
+    "endpoint": "https://open.bigmodel.cn/api/paas/v4",
+    "api": "openai-completions",
+    "model": "glm-5.2",
+    "group": "cloud"
+  },
+  {
+    "name": "Z.AI (Global)",
+    "logo": "zai",
+    "endpoint": "https://api.z.ai/api/paas/v4",
+    "api": "openai-completions",
+    "model": "glm-5.2",
+    "group": "cloud"
+  },
+  {
+    "name": "Moonshot AI (China)",
+    "logo": "moonshotai",
+    "endpoint": "https://api.moonshot.cn/v1",
+    "api": "openai-completions",
+    "model": "kimi-k3",
+    "group": "cloud"
+  },
+  {
+    "name": "Moonshot AI (Global)",
+    "logo": "moonshotai",
+    "endpoint": "https://api.moonshot.ai/v1",
+    "api": "openai-completions",
+    "model": "kimi-k3",
+    "group": "cloud"
+  },
+  {
+    "name": "DeepSeek",
+    "logo": "deepseek",
+    "endpoint": "https://api.deepseek.com",
+    "api": "openai-completions",
+    "model": "deepseek-v4-pro",
+    "group": "cloud"
+  },
+  {
+    "name": "Volcengine Ark",
+    "logo": "volcengine",
+    "endpoint": "https://ark.cn-beijing.volces.com/api/v3",
+    "api": "openai-completions",
+    "model": "deepseek-v4-pro-ga-260813",
+    "group": "more"
+  },
+  {
+    "name": "Volcengine Ark Coding Plan",
+    "logo": "volcengine-coding-plan",
+    "endpoint": "https://ark.cn-beijing.volces.com/api/coding/v3",
+    "api": "openai-completions",
+    "model": "glm-5.3",
+    "group": "more"
+  },
+  {
+    "name": "OpenRouter",
+    "logo": "openrouter",
+    "endpoint": "https://openrouter.ai/api/v1",
+    "api": "openai-completions",
+    "model": "anthropic/claude-sonnet-5",
+    "group": "cloud"
+  },
+  {
+    "name": "MiniMax (China)",
+    "logo": "minimax",
+    "endpoint": "https://api.minimaxi.com/v1",
+    "api": "openai-completions",
+    "model": "MiniMax-M3",
+    "group": "more"
+  },
+  {
+    "name": "MiniMax (Global)",
+    "logo": "minimax",
+    "endpoint": "https://api.minimax.io/v1",
+    "api": "openai-completions",
+    "model": "MiniMax-M3",
+    "group": "more"
+  },
+  {
+    "name": "Groq",
+    "logo": "groq",
+    "endpoint": "https://api.groq.com/openai/v1",
+    "api": "openai-completions",
+    "model": "openai/gpt-oss-120b",
+    "group": "more"
+  },
+  {
+    "name": "NVIDIA",
+    "logo": "nvidia",
+    "endpoint": "https://integrate.api.nvidia.com/v1",
+    "api": "openai-completions",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "group": "more"
+  },
+  {
+    "name": "Ollama Cloud",
+    "logo": "ollama-cloud",
+    "endpoint": "https://ollama.com/v1",
+    "api": "openai-completions",
+    "model": "gpt-oss:120b",
+    "group": "more"
+  },
+  {
+    "name": "Amazon Bedrock",
+    "logo": "amazon-bedrock",
+    "endpoint": "",
+    "api": "bedrock-converse-stream",
+    "model": "us.anthropic.claude-sonnet-5",
+    "group": "more"
+  },
+  {
+    "name": "Azure AI",
+    "logo": "azure",
+    "endpoint": "",
+    "api": "azure-openai-responses",
+    "model": "gpt-5.5",
+    "group": "more"
+  }
+]

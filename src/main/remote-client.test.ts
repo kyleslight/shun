@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -610,4 +610,93 @@ test('background watch list keeps completion and approval notifications while su
     assert.ok(!events.some(event => event.type === 'turn.delta'))
     assert.deepEqual(await remote.client.request(desktop.id, 'tasks.list'), [])
   } finally { await remote.stop() }
+})
+
+test('paired controller can open the assistant and read a native task with history',async()=>{
+  const dir=await mkdtemp('/tmp/shun-mobile-')
+  const previous=process.env.SHUN_HOME
+  const profile=process.env.SHUN_USER_DATA
+  process.env.SHUN_HOME=dir
+  process.env.SHUN_USER_DATA=dir
+  const {nativeClient}=await import('../../packages/desktop/native-client.mjs')
+  const {mobileRequests}=await import('../../packages/desktop/mobile.mjs')
+  const call=nativeClient()
+  const request=mobileRequests(call)
+  const remote=await harness(frame=>request(frame,'test'))
+  try {
+    await writeFile(join(dir,'state.json'),JSON.stringify({tasks:[{id:'phone-test',workspace:'',title:'Read history',createdAt:1,updatedAt:2,turns:[{id:'m',role:'user',content:'手机测试'}]}]}))
+    await remote.host.start()
+    await remote.client.start()
+    const paired=await remote.client.pair((await remote.host.beginPairing('Desktop')).qr)
+    await until(()=>remote.client.desktops().find(t=>t.connected),'connect')
+    const read=(kind:string,payload={})=>remote.client.request(paired.id,kind,payload) as Promise<any>
+    assert.equal((await read('tasks.list'))[0].id,'phone-test')
+    assert.equal((await read('task.snapshot',{taskId:'phone-test'})).turns[0].content,'手机测试')
+    const assistant=await read('assistant.open')
+    assert.equal((await read('task.snapshot',{taskId:assistant.id})).title,'Shun')
+    assert.deepEqual((await read('assistant.overview')).runs,[])
+    assert.deepEqual((await read('models.list')).providers,[])
+    await assert.rejects(read('service.stop'),/unavailable/)
+  } finally {
+    await remote.stop()
+    await call('service.stop').catch(()=>{})
+    if(previous===undefined)delete process.env.SHUN_HOME
+    else process.env.SHUN_HOME=previous
+    if(profile===undefined)delete process.env.SHUN_USER_DATA
+    else process.env.SHUN_USER_DATA=profile
+    await rm(dir,{recursive:true,force:true})
+  }
+})
+
+test('paired phone receives a complete reply after importing a long conversation', async () => {
+  const { mobileTimeline } = await import('../../packages/desktop/mobile.mjs')
+  const profile = await mkdtemp(join(tmpdir(), 'shun-phone-history-'))
+  const taskId = 'phone-history-test'
+  const runId = 'remote-run'
+  const base = 62055
+  const rows = [
+    { type: 'request', runId, messageId: 'pending', text: 'hi' },
+    { type: 'agent', runId, event: { type: 'delta', text: '你好' } },
+    { type: 'checkpoint' },
+    { type: 'agent', runId, event: { type: 'done' } },
+  ].map((payload, i) => ({ taskId, seq: i + 1, at: Date.now(), payload }))
+  let sequence = 0
+  const timeline = mobileTimeline(async (method: string, input: { after: number }) => {
+    if (method === 'task.list') return [{ id: taskId, sequence }]
+    if (method === 'task.events') return { sequence, events: rows.slice(input.after, sequence) }
+    assert.equal(method, 'task.snapshot')
+    return { task: { id: taskId, title: 'Chat', workspace: '' }, sequence,
+      turns: sequence ? [{ id: runId, role: 'assistant', content: '你好', completedAt: Date.now() }] : [] }
+  }, profile)
+  const remote = await harness(frame => timeline.request(frame, 'test'))
+  try {
+    await mkdir(join(profile, 'task-events'))
+    await writeFile(join(profile, 'task-events', taskId + '.jsonl'), JSON.stringify({ taskId, seq: base }) + '\n')
+    const sync = await timeline.sync(remote.host)
+    await remote.host.start()
+    await remote.client.start()
+    const paired = await remote.client.pair((await remote.host.beginPairing('Desktop')).qr)
+    await until(() => remote.client.desktops().find(t => t.connected), 'connect')
+    await remote.client.watchTasks(paired.id, [taskId])
+    const snapshot = () => remote.client.request(paired.id, 'task.snapshot', { taskId }) as Promise<any>
+    assert.equal((await snapshot()).latestSeq, base)
+    sequence = 2
+    await sync()
+    sequence = 4
+    await sync()
+    await sync()
+    const received = () => remote.batches.flatMap(batch => batch.events)
+    await until(() => received().some(event => event.type === 'run.finished'), 'phone completion')
+    assert.deepEqual(received().map(e => e.seq), rows.map(row => base + row.seq))
+    assert.deepEqual(received().map(e => e.type), ['run.started', 'turn.delta', 'task.patch', 'run.finished'])
+    const recovered = await snapshot()
+    assert.equal(recovered.latestSeq, base + 4)
+    assert.equal(recovered.status, 'completed')
+    assert.equal(recovered.turns.at(-1).content, '你好')
+    const replay = await timeline.request({ kind: 'task.events', payload: { taskId, afterSeq: base + 2 } }, 'test')
+    assert.deepEqual(replay.events.map((e: {seq:number}) => e.seq), [base + 3, base + 4])
+  } finally {
+    await remote.stop()
+    await rm(profile, { recursive: true, force: true })
+  }
 })

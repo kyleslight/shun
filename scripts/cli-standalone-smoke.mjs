@@ -1,17 +1,27 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
-import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
-import { createHostClient } from '../src/host/transport.ts'
+import { createConnection } from 'node:net'
 
 const execute = promisify(execFile)
 const archive = resolve(process.argv[2] || `release-cli/shun-cli-${process.platform}-${process.arch}.${process.platform === 'win32' ? 'zip' : 'tar.gz'}`)
 const temporary = await mkdtemp(join(tmpdir(), 'shun-standalone-smoke-'))
 const home = join(temporary, 'home'), workspace = join(temporary, 'work')
-const call = createHostClient(home)
+async function call(method,input={}) {
+  const rpc = join(home,'native','rpc')
+  const socket = createConnection(process.platform === 'win32' ? '\\\\.\\pipe\\shun-'+await readFile(rpc,'utf8') : rpc)
+  socket.setTimeout(5000,()=>socket.destroy(Error('RPC timeout')))
+  socket.write(JSON.stringify({method,input})+'\n')
+  const chunks=[]
+  for await (const chunk of socket) chunks.push(chunk)
+  const {error,result}=JSON.parse(Buffer.concat(chunks))
+  if (error) throw Error(error)
+  return result
+}
 let servicePid
 const provider = createServer(async (req, res) => {
   let raw = ''; for await (const chunk of req) raw += chunk
@@ -24,23 +34,20 @@ const provider = createServer(async (req, res) => {
 try {
   await execute('tar', ['-xf', archive, '-C', temporary])
   await mkdir(workspace)
-  const executable = join(temporary, 'shun/runtime', process.platform === 'win32' ? 'node.exe' : 'node')
-  const entry = join(temporary, 'shun/app/bin/shun.mjs')
-  const options = { cwd: workspace, env: { ...process.env, SHUN_HOME: home, PATH: process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32') : '/usr/bin:/bin' }, timeout: 30000 }
-  assert.match((await execute(executable, [entry, '--version'], options)).stdout, /^Shun /)
-  assert.match((await execute(executable, [join(temporary, 'shun/runtime/npm/bin/npm-cli.js'), '--version'], options)).stdout, /^\d+\./)
+  const executable = join(temporary, 'shun', process.platform === 'win32' ? 'shun.exe' : 'shun')
+  const options = { cwd: workspace, env: { ...process.env, SHUN_HOME: home, SHUN_USER_DATA: home, SHUN_API_KEY: "fixture", PATH: process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32') : '/usr/bin:/bin' }, timeout: 30000 }
+  assert.match((await execute(executable, ['--version'], options)).stdout, /^Shun /)
   // Simultaneous initial clients must settle on one service owner.
-  await Promise.all([execute(executable, [entry, 'tasks'], options), execute(executable, [entry, 'tasks'], options)])
+  await Promise.all([execute(executable, ['tasks'], options), execute(executable, ['tasks'], options)])
   servicePid = (await call('hello')).pid
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve))
-  const config = await call('provider.save', { name: 'Standalone fixture', endpoint: `http://127.0.0.1:${provider.address().port}/v1` })
-  await call('model.select', { providerId: config.providers[0].id, model: 'standalone-fixture' })
+  await execute(executable,['connect',`http://127.0.0.1:${provider.address().port}/v1`,'standalone-fixture'], options)
   const task = await call('task.create', { workspace })
-  const result = await execute(executable, [entry, 'run', 'Hello', '--task', task.id], options)
+  const result = await execute(executable, ['run', 'Hello', '--task', task.id], options)
   assert.match(result.stdout, /Standalone Shun works/)
   assert.equal((await call('hello')).pid, servicePid)
   assert.equal((await call('task.snapshot', { taskId: task.id })).turns.length, 2)
-  await execute(executable, [entry, 'service', 'stop'], options)
+  await execute(executable, ['service', 'stop'], options)
   for (let attempt = 0; attempt < 50; attempt++) {
     try { await call('hello') } catch { servicePid = undefined; break }
     await new Promise(resolve => setTimeout(resolve, 100))

@@ -159,6 +159,19 @@ test('local transport rejects missing credentials and simultaneous service owner
   } finally { await host.close() }
 })
 
+test('rapid desktop restarts keep ownership with the newly started server', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'shun-restart-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const first = await startHostServer(root)
+  await Promise.all([first.close(), first.close()])
+  const second = await startHostServer(root)
+  try {
+    await first.close()
+    await assert.rejects(startHostServer(root), /already running/)
+    assert.equal((await createHostClient(root)('hello')).protocol, 2)
+  } finally { await second.close() }
+})
+
 test('normal Node execution sends a pasted image and restores the same session on the next turn', async t => {
   const requests: any[] = []
   const provider = createServer(async (req, res) => {
@@ -341,4 +354,30 @@ test('live CLI messages steer, queue, interrupt and continue without creating an
   await service.call('task.stop', { taskId: task.id })
   snapshot = await service.snapshot(task.id)
   assert.equal(snapshot.activeRun, undefined)
+})
+
+test('file-only messages and queued files are readable by task attachment ID', async t => {
+  const inputs: string[] = []
+  let options!: AgentRunOptions
+  const { service, task, workspace } = await fixture(t, async (request, signal, _emit, tools) => {
+    inputs.push(request.text)
+    options = tools
+    tools.onInputReady?.({ send: async input => { inputs.push(input.text) } })
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+  })
+  const file = await service.call('attachment.add', { taskId: task.id, name: 'notes.txt', data: Buffer.from('fixture document').toString('base64') })
+  const payload = { taskId: task.id, attachments: [file.id], text: '' }
+  await service.call('task.send', payload)
+  try {
+    await service.call('task.input', { ...payload, mode: 'followUp' })
+    assert.equal(inputs.length, 2)
+    for (const text of inputs) assert.ok(text.includes(file.id) && !text.includes(workspace))
+    const read = options.customTools?.find(tool => tool.name === 'attachment_read')
+    assert.ok(read)
+    const output = await read.execute('call', { attachment_id: file.id }, undefined, undefined, undefined as never)
+    assert.match(JSON.stringify(output.content), /fixture document/)
+    const snapshot = await service.snapshot(task.id)
+    assert.equal(snapshot.turns[0].content, '')
+    assert.equal(snapshot.turns[0].attachments?.[0].id, file.id)
+  } finally { await service.call('task.stop', { taskId: task.id }) }
 })

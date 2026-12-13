@@ -689,6 +689,7 @@ const remoteUploadChunkBytes = 384 * 1024
 const remoteUploadLimitBytes = 64 * 1024 * 1024
 
 async function requestRemote(frame: { id: string; kind: string; payload: Record<string, unknown> }, linkId: string) {
+  if (frame.kind.startsWith("local.preferences.")) throw Error("This setting is available on this computer only.")
   const payload = frame.payload
   if (frame.kind === 'task.run.cancel') {
     const taskId = String(payload.taskId || '')
@@ -905,7 +906,10 @@ ipcMain.on('remote:response', (_event, id: string, result: { ok: boolean; data?:
   else pending.reject(Error(result.error || 'Desktop command failed.'))
 })
 
-ipcMain.handle('remote:pair', () => remoteRelay?.beginPairing(hostname().replace(/\.local$/i, '')) ?? Promise.reject(Error('Remote relay is not ready.')))
+function beginDevicePairing() {
+  return remoteRelay?.beginPairing(hostname().replace(/\.local$/i, '')) ?? Promise.reject(Error('Remote relay is not ready.'))
+}
+ipcMain.handle('remote:pair', beginDevicePairing)
 ipcMain.handle('remote:devices', () => remoteRelay?.pairedDevices() ?? [])
 ipcMain.handle('remote:forget', (_, id: string) => { lanDownloads.revoke(); return remoteRelay?.forgetDevice(String(id)) ?? Promise.reject(Error('Remote relay is not ready.')) })
 // This Desktop as the controller of another Shun. The link, its crypto, and its
@@ -2167,6 +2171,45 @@ ipcMain.handle('agent:run', async (event, req: AgentRequest): Promise<AgentRunSt
 })
 
 async function desktopConversations(method: string, input: Record<string, any> = {}): Promise<any> {
+  if (['preferences.read', 'preferences.set', 'preferences.connection', 'preferences.deployment', 'preferences.import', 'preferences.export'].includes(method)) {
+    return requestRemoteRenderer({ id: randomUUID(), kind: 'local.' + method, payload: input })
+  }
+  if (method === 'publisher.status') return { identity: await requirePublisherIdentity().status() }
+  if (method === 'publisher.request') {
+    const { challengeId } = await requirePublisherIdentity().requestCode(String(input.email || ''))
+    return { challengeId }
+  }
+  if (method === 'publisher.verify') return { identity: await requirePublisherIdentity().verify({
+    challengeId: String(input.challengeId || ''), code: String(input.code || ''), email: String(input.email || ''),
+  }) }
+  if (method === 'publisher.unbind') { await requirePublisherIdentity().unbind(); return {} }
+  if (method === 'device.pair') return beginDevicePairing()
+  if (method === 'device.list') return { computers: remoteClient?.desktops() ?? [], phones: remoteRelay?.pairedDevices() ?? [] }
+  if (method === 'device.connect') {
+    if (!remoteClient || typeof input.code !== 'string') throw Error('Pairing is unavailable.')
+    await remoteClient.pair(input.code)
+    return true
+  }
+  if (method === 'device.disconnect') {
+    if (!remoteClient || typeof input.id !== 'string') throw Error('Select a computer.')
+    await remoteClient.unpair(input.id)
+    return true
+  }
+  if (method === 'device.forget') {
+    if (!remoteRelay || typeof input.id !== 'string') throw Error('Select a device.')
+    lanDownloads.revoke()
+    await remoteRelay.forgetDevice(input.id)
+    return true
+  }
+  if (method === 'schedule.list') return localSchedules.list()
+  if (method === 'schedule.create') return localSchedules.create(input.schedule)
+  if (method === 'schedule.update') return localSchedules.update(input.id, input.patch)
+  if (method === 'schedule.run') { await localSchedules.runNow(input.id); return true }
+  if (method === 'schedule.remove') { await localSchedules.remove(input.id); return true }
+  if (['task.rename','task.delete','task.archive','task.restore'].includes(method)) {
+    if (!input.taskId || typeof input.taskId !== 'string') throw Error('Choose a task.')
+    return requestRemoteRenderer({ id: randomUUID(), kind: method, payload: { taskId: input.taskId, title: input.title } })
+  }
   if (method === 'task.stop') {
     if (typeof input.taskId !== 'string' || !input.taskId) throw Error('Task id is required.')
     pauseTaskImmediately(input.taskId)
@@ -2181,7 +2224,7 @@ async function desktopConversations(method: string, input: Record<string, any> =
   if (!state) throw Error('Desktop conversation history is unavailable.');
   const owned = state.tasks.filter(task => task.conversationSource !== 'service');
   const describe = (task: Task) => ({ purpose: task.purpose, id: task.id, title: task.title, workspace: task.workspace, model: task.model || state.settings.model, providerId: state.settings.providerId, createdAt: task.createdAt, updatedAt: task.updatedAt, lastActivityAt: conversationActivity(task), archivedAt: task.archivedAt, activeRun: taskRuns.get(task.id) });
-  if (method === 'task.list') return recentConversations(owned.filter(task => task.turns.length > 0).map(describe));
+  if (method === 'task.list') return recentConversations(owned.filter(task => task.turns.length > 0).map(describe), input.includeArchived === true);
   const task = owned.find(task => task.id === input.taskId);
   if (!task) throw Error('Desktop conversation not found.');
   if (method === 'task.snapshot' || method === 'task.events') {
@@ -2191,7 +2234,9 @@ async function desktopConversations(method: string, input: Record<string, any> =
     return method === 'task.snapshot' ? snapshot : { task: snapshot.task, activeRun, trustRequired: false, events: await taskEvents.read(task.id, Number(input.after) || 0) }
   }
   if (method === 'task.input') {
-    if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 200000) throw Error('Enter a message (maximum 200000 characters).')
+    const ids = input.attachments ?? []
+    if (!Array.isArray(ids) || ids.length > 16 || ids.some(id => typeof id !== 'string')) throw Error('Choose at most 16 attachments.')
+    if (typeof input.text !== 'string' || (!input.text.trim() && !ids.length) || input.text.length > 200000) throw Error('Enter a message or attach a file (maximum 200000 characters).')
     const mode = input.mode || 'steer'
     if (!['steer', 'followUp', 'interrupt'].includes(mode)) throw Error('Choose steer, followUp, or interrupt.')
     const runId = taskRuns.get(task.id), active = runId ? runs.get(runId) : undefined
@@ -2200,16 +2245,14 @@ async function desktopConversations(method: string, input: Record<string, any> =
       await stopActiveTaskRun(task.id)
       return { ...await desktopConversations('task.send', input), delivery: 'started' }
     }
-    const ids = input.attachments || []
-    if (!Array.isArray(ids) || ids.length > 16 || ids.some(id => typeof id !== 'string')) throw Error('Choose at most 16 attachments.')
     const attached = await Promise.all(ids.map((id: string) => attachments.describe(task.id, id)))
-    const images = await Promise.all(attached.map(async item => {
+    const images = await Promise.all(attached.filter(item => item.kind === 'image').map(async item => {
       const preview = await previewAttachment(attachments, task.id, item.id, undefined, 'model')
       if (preview.mode !== 'image') throw Error('Only image attachments are supported.')
       return { type: 'image' as const, mimeType: preview.mimeType, data: preview.data }
     }))
     const messageId = randomUUID()
-    await active.input.send({ messageId, text: input.text, images, mode })
+    await active.input.send({ messageId, text: input.text + attachmentManifest(attached.filter(item => item.kind !== 'image')), images, mode })
     await taskEvents.append(task.id, { type: 'request', delivery: mode, runId, messageId, text: input.text, attachments: attached })
     await mutateSavedState(state => {
       const held = state.tasks.find(item => item.id === task.id)
@@ -2219,8 +2262,10 @@ async function desktopConversations(method: string, input: Record<string, any> =
   }
   if (method === 'task.send') {
     if (!win || win.isDestroyed()) throw Error('Open Shun Desktop to continue this conversation.');
-    if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 200000) throw Error('Enter a message (maximum 200000 characters).');
-    const attached = await Promise.all((input.attachments || []).map((id: string) => attachments.describe(task.id, id)));
+    const ids = input.attachments ?? []
+    if (!Array.isArray(ids) || ids.length > 16 || ids.some(id => typeof id !== 'string')) throw Error('Choose at most 16 attachments.')
+    if (typeof input.text !== 'string' || (!input.text.trim() && !ids.length) || input.text.length > 200000) throw Error('Enter a message or attach a file (maximum 200000 characters).');
+    const attached = await Promise.all(ids.map((id: string) => attachments.describe(task.id, id)));
     const id = randomUUID();
     const req: AgentRequest = { id, resumePaused: true, messageId: randomUUID(), taskId: task.id, text: input.text, attachments: attached,
       settings: taskModelSettings(state.settings, task),

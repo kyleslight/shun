@@ -1,3 +1,5 @@
+import { settledToolForDisplay, groupedTimeline, noTimeline, toolGroupKind, isRefreshableEditFailure, recoveredEditGroup, isRecoveredBrowserConnectionFailure, attachmentToolName, displayToolTarget, actionGroupCopy } from "./activity-display";
+import { turnTools, conversationModels, normalizeProviderModels, normalizeMarkdown, compactCount, contextMeterValues } from "../../conversation-display";
 import { taskModelSettings, selectModelSettings } from '../../task-model-settings';
 import { SubscriptionLogin } from './subscription-login';
 import { mergeAssistantTask } from './assistant-task-merge';
@@ -20,6 +22,7 @@ import hljs from "highlight.js/lib/common";
 import { Marked } from "marked";
 import { markedHighlight } from "marked-highlight";
 import QRCode from "qrcode";
+import { pairingImageOptions } from "../../desktop-pairing";
 import { markedMathExtension } from "./math-markdown";
 import {
   Archive,
@@ -132,7 +135,7 @@ import type {
 import { parseMarketplaceDeepLink, type MarketplaceBlock, type MarketplaceSummary } from "../../marketplace";
 import type { PluginProvenance, PublisherChallenge, PublisherIdentity } from "../../shared";
 
-import { applyDefaultPluginInstallations, compactCloudProviderDeployments, compactProviderModelMenu, compactResumeToolOutput, contextAfterCompaction, contextTokens, decisionRouteForEndpoint, decisionRouteForId, decisionRouteOrder, decisionRoutes, externalLinkUrl, gitWorkbenchPermissions, hasContinuationState, hasTaskContent, hasTaskMessages, isSoftNotFoundSource, isTaskWorkspaceLocked, keepCurrentDraft, latestProviderFailure, latestUnsentTask, nextTaskWorkspace, normalizeProviderConnection, pluginDefaultsVersion, providerModelMatches, workspaceLabel } from "../../shared";
+import { applyDefaultPluginInstallations, compactCloudProviderDeployments, compactProviderModelMenu, compactResumeToolOutput, contextAfterCompaction, decisionRouteForEndpoint, decisionRouteForId, decisionRouteOrder, decisionRoutes, externalLinkUrl, gitWorkbenchPermissions, hasContinuationState, hasTaskContent, hasTaskMessages, isSoftNotFoundSource, isTaskWorkspaceLocked, keepCurrentDraft, latestProviderFailure, latestUnsentTask, nextTaskWorkspace, normalizeProviderConnection, pluginDefaultsVersion, providerModelMatches, workspaceLabel } from "../../shared";
 import { applyRequestedTaskTurn, applyAgentRunState, applyTurnCompaction, compactActivityTarget, compactShellActivity, completedMermaidBlockCount, feedFollowsDockGrowth, feedIsNearEnd, feedScrollModeAfterScroll, finishTaskRun, latestActivityDetail, nextRunnablePrompt, nextStreamingText, normalizeRestoredTurn, runningTurnAnchorId, settleTurnCompaction, streamedFeedIsCaughtUp, streamedFeedScrollTop, summarizedFailureCount, taskHasActiveBackground, taskRunIsActive, toolChangesSkillCatalog, trailingTurnCompaction, turnAwaitsModelOutput, turnIsCompacting, upsertContext, verificationActivityResult, visibleWorkspaceChangeCount, type FeedScrollMode } from './task-runtime';
 import { isShellTool, productToolOutputForDisplay, productToolPresentation, shellCommand, webSearchQuery, webReadUrl } from '../../tool-presentation';
 import { remoteDiff, remoteRepository, remoteTaskEvent, remoteTaskHistory, remoteTaskImages, remoteTaskList, remoteTaskSnapshot, remoteToolRecord } from '../../remote-projection';
@@ -142,7 +145,7 @@ import { PluginViewHost } from './plugin-view-host';
 import { TerminalPanel } from './terminal-panel';
 import { RemoteTerminalPanel } from './remote-terminal-panel';
 import { parsePluginViewRecents, pluginRailViewsForWorkspace, pluginViewKey, prunePluginViewRecents, rememberPluginView, type PluginViewRecents } from './plugin-view-recents';
-import { sidebarTaskRecency, sortTasksForSidebar } from './sidebar-task-order';
+import { taskGroups, sidebarTaskPageSize, sortTasksForSidebar } from './sidebar-task-order';
 import {
   changeDiffFor, changeKindLabel, remoteRunningTurnId, remoteTaskShim, remoteToolDetail, remoteToolOutput, remoteToolTitle, remoteTurnsAsLocal,
   type RemoteAttachment, type RemoteChangesState, type RemoteConfirmation, type RemoteDiffHunk, type RemoteEvent, type RemoteResource, type RemoteSnapshot,
@@ -192,31 +195,7 @@ function configuredProviderName(provider: Provider, catalog: ProviderCatalog | n
   return match ? localizedName(match, zh) : provider.name;
 }
 
-function configuredProviderLogoId(provider: Provider) {
-  const clue = `${provider.catalogId || ""} ${provider.kind} ${provider.name} ${provider.endpoint}`.toLowerCase(),
-    aliases: Array<[RegExp, string]> = [
-      [/openrouter/, "openrouter"],
-      [/deepseek/, "deepseek"],
-      [/volcengine|volces\.com|ark\.cn-beijing/, "volcengine"],
-      [/anthropic|claude/, "anthropic"],
-      [/google|gemini|generativelanguage/, "google"],
-      [/(?:^|\s)xai(?:\s|$)|grok|api\.x\.ai/, "xai"],
-      [/zhipu|bigmodel|z\.ai|(?:^|\s)zai(?:-|\s|$)/, "zai"],
-      [/moonshot|kimi/, "moonshotai"],
-      [/xiaomi|mimo/, "xiaomi"],
-      [/minimax/, "minimax"],
-      [/(?:^|\s)groq(?:\s|$)|api\.groq/, "groq"],
-      [/nvidia|integrate\.api\.nvidia/, "nvidia"],
-      [/bedrock/, "amazon-bedrock"],
-      [/azure/, "azure"],
-      [/ollama/, "ollama"],
-      [/lmstudio|lm studio/, "lmstudio"],
-      [/llamacpp|llama\.cpp/, "llamacpp"],
-      [/(?:^|\s)vllm(?:\s|$)/, "vllm"],
-      [/openai|api\.openai\.com/, "openai"],
-    ];
-  return aliases.find(([pattern]) => pattern.test(clue))?.[1];
-}
+import { configuredProviderLogoId } from "./provider-logo";
 
 function ConfiguredProviderMark({ provider }: { provider: Provider }) {
   const id = configuredProviderLogoId(provider);
@@ -333,35 +312,6 @@ const uid = () => crypto.randomUUID(),
     updatedAt: Date.now(),
   }),
   first = makeTask();
-
-function normalizeProviderModels(provider: Provider, fallbackWindow: number): ProviderModel[] {
-  const raw = Array.isArray(provider.models) ? (provider.models as unknown[]) : [];
-  return raw
-    .map((item): ProviderModel | null =>
-      typeof item === "string"
-        ? { id: item, contextWindow: provider.contextWindow || fallbackWindow, maxOutputTokens: 8192 }
-        : item && typeof item === "object" && "id" in item
-          ? {
-              id: String((item as ProviderModel).id),
-              name: (item as ProviderModel).name,
-              family: (item as ProviderModel).family,
-              releaseDate: (item as ProviderModel).releaseDate,
-              lastUpdated: (item as ProviderModel).lastUpdated,
-              contextWindow: Number((item as ProviderModel).contextWindow) || provider.contextWindow || fallbackWindow,
-              maxOutputTokens: Number((item as ProviderModel).maxOutputTokens) || 8192,
-              vision: (item as ProviderModel).vision,
-              reasoning: (item as ProviderModel).reasoning,
-              toolCall: (item as ProviderModel).toolCall,
-              requestPriorityParameter: (item as ProviderModel).requestPriorityParameter === 'priority' ? 'priority' : undefined,
-              toolSchemaPlacement: (item as ProviderModel).toolSchemaPlacement === 'message' ? 'message' : undefined,
-              featured: (item as ProviderModel).featured,
-              status: (item as ProviderModel).status,
-              enabled: (item as ProviderModel).enabled,
-            }
-          : null,
-    )
-    .filter((item): item is ProviderModel => Boolean(item?.id));
-}
 
 function resolveUiLanguage(value: Settings["language"]): UiLanguage {
   if (value === "zh-CN") return "zh";
@@ -763,12 +713,7 @@ export function App() {
       setPairingDialog({ status: "loading" });
       try {
         const pairing = await window.shun.beginRemotePairing(),
-          image = await QRCode.toDataURL(pairing.qr, {
-            errorCorrectionLevel: "M",
-            margin: 2,
-            width: 248,
-            color: { dark: "#000000", light: "#ffffff" },
-          });
+          image = await QRCode.toDataURL(pairing.qr, pairingImageOptions);
         setPairingDialog({ status: "ready", pairing, image });
       } catch (error) {
         setPairingDialog({
@@ -812,19 +757,7 @@ export function App() {
     matchingWorkspaces = knownWorkspaces.filter((path) =>
       path.toLowerCase().includes(projectQuery.trim().toLowerCase()),
     ),
-    provider = (() => {
-      try {
-        const resolved = taskModelSettings(settings, task || { workspace: settings.workspace });
-        return settings.providers.find(item => item.id === resolved.providerId);
-      } catch {
-        return settings.providers.find(item => item.id === settings.providerId) || settings.providers[0];
-      }
-    })(),
-    providerModels = provider ? normalizeProviderModels(provider, settings.contextWindow) : [],
-    selectedTaskModelId = settings.model,
-    selectedModelDefinition = providerModels.find(model => model.id === selectedTaskModelId),
-    selectedModelId = selectedTaskModelId,
-    composerModels = compactProviderModelMenu(providerModels.length ? providerModels : models.map((id) => ({ id, contextWindow: settings.contextWindow, maxOutputTokens: settings.maxTokens })), selectedModelId, provider?.kind === "cloud"),
+    { provider, providerModels, selectedModelDefinition, selectedModelId, composerModels } = conversationModels(settings, task, models),
     history = turns
       .filter((x) => x.content)
       .map(({ role, content }) => ({ role, content })),
@@ -3836,6 +3769,62 @@ export function App() {
         ...(view.activation?.localEndpoints ? { localEndpoints: true } : {}),
       }));
     }
+    if (request.kind.startsWith("local.preferences.")) {
+      const current = settingsRef.current;
+      const describe = (value: Settings) => ({
+        theme: value.theme || "system", language: value.language || "system", accent: value.accent || "blue",
+        sendWhileRunning: value.sendWhileRunning || "interrupt", temperature: value.temperature,
+        reasoningEffort: value.reasoningEffort || "medium", executionStrategy: value.executionStrategy || "balanced",
+      });
+      if (request.kind === "local.preferences.read") return describe(current);
+      if (request.kind === "local.preferences.import") {
+        const imported = await window.shun.importTask();
+        if (!imported) return {};
+        const tasks = [imported, ...tasksRef.current];
+        tasksRef.current = tasks;
+        setTasks(tasks);
+        await saveState({ tasks, keepId: imported.id });
+        return { id: imported.id };
+      }
+      if (request.kind === "local.preferences.export") {
+        const item = currentTasks.find(t => t.id === payload.taskId);
+        if (!item) throw Error("Select a task first.");
+        return { exported: await window.shun.exportTask(await withTimeline(item)) };
+      }
+      let next: Settings;
+      if (request.kind === "local.preferences.connection") {
+        const endpoint = new URL(String(payload.endpoint));
+        if (!["https:", "http:"].includes(endpoint.protocol) || endpoint.username || endpoint.password) throw Error("Invalid endpoint.");
+        const edited = saveRemoteProvider(current, { id: String(payload.id), name: String(payload.name || ""), endpoint: String(payload.endpoint),
+          ...(typeof payload.apiKey === "string" ? { apiKey: payload.apiKey } : {}) });
+        if (!edited) throw Error("Provider is unavailable.");
+        next = edited;
+      } else if (request.kind === "local.preferences.deployment") {
+        const provider = current.providers.find(p => p.id === payload.providerId);
+        const contextWindow = Number(payload.contextWindow), maxOutputTokens = Number(payload.maxOutputTokens);
+        if (!provider || !Number.isSafeInteger(contextWindow) || contextWindow < 1024 || contextWindow > 10000000 ||
+            !Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > contextWindow) throw Error("Invalid deployment limits.");
+        const models = normalizeProviderModels(provider, provider.contextWindow);
+        if (!models.some(model => model.id === payload.id)) throw Error("Unknown deployment.");
+        next = { ...current, providers: current.providers.map(p => p !== provider ? p : { ...p,
+          models: models.map(m => m.id === payload.id ? { ...m, contextWindow, maxOutputTokens } : m) }),
+          ...(current.providerId === provider.id && current.model === payload.id ? { contextWindow, maxTokens: maxOutputTokens } : {}) };
+      } else if (request.kind === "local.preferences.set") {
+        const options = new Map<string, readonly string[]>([
+          ["theme", ["dark", "light", "system"]], ["language", ["en", "zh-CN", "system"]], ["accent", accentOptions],
+          ["sendWhileRunning", ["interrupt", "queue"]], ["reasoningEffort", ["low", "medium", "high"]],
+          ["executionStrategy", ["fast", "balanced", "deliberate"]],
+        ]);
+        const key = String(payload.key), value = payload.value;
+        if (key === "temperature" ? typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 2
+          : typeof value !== "string" || !options.get(key)?.includes(value)) throw Error("Invalid preference.");
+        next = { ...current, [key]: value };
+      } else throw Error("Unknown preference.");
+      settingsRef.current = next;
+      setSettings(next);
+      await saveState();
+      return describe(next);
+    }
     if (request.kind === "models.list") {
       const current = settingsRef.current;
       return {
@@ -6466,7 +6455,7 @@ function environmentPopoverPosition(trigger: HTMLButtonElement | null) {
 }
 
 type ScheduleFilter = 'all' | LocalSchedule['status'];
-type ScheduleEditorDraft = { taskId: string; name: string; prompt: string; mode: 'once' | 'hourly' | 'daily' | 'weekdays' | 'weekly' | 'custom'; at: string; time: string; weekday: string; cron: string; timezone: string; missedPolicy: LocalSchedule['missedPolicy'] };
+import { type ScheduleEditorDraft, scheduleDraft, scheduleTriggerFromDraft, sortSchedules, scheduleSummary } from '../../schedule-editor'
 
 function ScheduledPage({ schedules, tasks, currentTaskId, language, sidebarOpen, revealSidebar, create, update, remove, runNow, openTask, notify }: {
   schedules: LocalSchedule[]; tasks: Task[]; currentTaskId: string; language: UiLanguage; sidebarOpen: boolean; revealSidebar: () => void;
@@ -6603,14 +6592,6 @@ function ScheduleEditor({ schedule, tasks, initialTaskId, language, close, save,
   </form></div>;
 }
 
-function scheduleDraft(schedule: LocalSchedule | undefined, taskId: string): ScheduleEditorDraft {
-  const timezone = schedule?.trigger.kind === 'cron' ? schedule.trigger.timezone : Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', trigger = schedule?.trigger, cron = trigger?.kind === 'cron' ? trigger.expression : '0 9 * * 1-5', hourly = cron.match(/^(\d+) \* \* \* \*$/), parsed = cron.match(/^(\d+) (\d+) \* \* (\*|1-5|[0-6])$/), mode: ScheduleEditorDraft['mode'] = trigger?.kind === 'once' ? 'once' : hourly ? 'hourly' : parsed?.[3] === '*' ? 'daily' : parsed?.[3] === '1-5' ? 'weekdays' : parsed?.[3] && /^[0-6]$/.test(parsed[3]) ? 'weekly' : 'custom', defaultAt = new Date(Date.now() + 3_600_000); defaultAt.setSeconds(0, 0);
-  return { taskId: schedule?.taskId || taskId, name: schedule?.name || '', prompt: schedule?.prompt || '', mode, at: trigger?.kind === 'once' ? datetimeLocal(trigger.at) : datetimeLocal(defaultAt.toISOString()), time: hourly ? `00:${hourly[1].padStart(2, '0')}` : parsed ? `${parsed[2].padStart(2, '0')}:${parsed[1].padStart(2, '0')}` : '09:00', weekday: parsed?.[3] && /^[0-6]$/.test(parsed[3]) ? parsed[3] : '1', cron, timezone, missedPolicy: schedule?.missedPolicy || 'run_once' };
-}
-function scheduleTriggerFromDraft(draft: ScheduleEditorDraft): LocalSchedule['trigger'] { if (draft.mode === 'once') { const timestamp = new Date(draft.at).getTime(); if (!Number.isFinite(timestamp)) throw Error('Choose a valid run time.'); return { kind: 'once', at: new Date(timestamp).toISOString() }; } const [hour, minute] = draft.time.split(':').map(Number), expression = draft.mode === 'hourly' ? `${Number(minute) || 0} * * * *` : draft.mode === 'daily' ? `${Number(minute) || 0} ${Number(hour) || 0} * * *` : draft.mode === 'weekdays' ? `${Number(minute) || 0} ${Number(hour) || 0} * * 1-5` : draft.mode === 'weekly' ? `${Number(minute) || 0} ${Number(hour) || 0} * * ${draft.weekday}` : draft.cron; return { kind: 'cron', expression, timezone: draft.timezone.trim() }; }
-function datetimeLocal(value: string) { const date = new Date(value), local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000); return local.toISOString().slice(0, 16); }
-function sortSchedules(items: LocalSchedule[]) { return [...items].sort((a, b) => (a.nextRunAt ?? Number.MAX_SAFE_INTEGER) - (b.nextRunAt ?? Number.MAX_SAFE_INTEGER) || b.updatedAt - a.updatedAt); }
-function scheduleSummary(schedule: LocalSchedule, language: UiLanguage) { const zh = language === 'zh'; if (schedule.trigger.kind === 'once') return `${zh ? '一次' : 'Once'} · ${new Intl.DateTimeFormat(zh ? 'zh-CN' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(schedule.trigger.at))}`; const expression = schedule.trigger.expression, hourly = expression.match(/^(\d+) \* \* \* \*$/), parsed = expression.match(/^(\d+) (\d+) \* \* (\*|1-5|[0-6])$/), time = parsed ? `${parsed[2].padStart(2, '0')}:${parsed[1].padStart(2, '0')}` : ''; if (hourly) return `${zh ? '每小时' : 'Hourly'} · :${hourly[1].padStart(2, '0')}`; if (parsed?.[3] === '*') return `${zh ? '每天' : 'Daily'} · ${time}`; if (parsed?.[3] === '1-5') return `${zh ? '工作日' : 'Weekdays'} · ${time}`; if (parsed?.[3] && /^[0-6]$/.test(parsed[3])) return `${zh ? '每周' : 'Weekly'} · ${time}`; return `${expression} · ${schedule.trigger.timezone}`; }
 function scheduleStatus(schedule: LocalSchedule, language: UiLanguage) { const zh = language === 'zh'; if (schedule.lastStatus === 'queued') return zh ? '已排队' : 'Queued'; if (schedule.lastStatus === 'running') return zh ? '运行中' : 'Running'; if (schedule.lastStatus === 'failed') return zh ? '失败' : 'Failed'; if (schedule.status === 'paused') return zh ? '已暂停' : 'Paused'; if (schedule.status === 'completed') return zh ? '已完成' : 'Completed'; if (schedule.nextRunAt) return `${zh ? '下次' : 'Next'} ${relative(schedule.nextRunAt, language)}`; return zh ? '运行中' : 'Active'; }
 
 function BrandMark({ hero }: { hero?: boolean }) {
@@ -7146,12 +7127,6 @@ function SwipeLayers({ text }: { text: string }) {
   return <span class="swipe-layers">{text}</span>;
 }
 
-function settledToolForDisplay(tool: ToolEvent, live: boolean): ToolEvent {
-  return live || tool.state !== "running"
-    ? tool
-    : { ...tool, state: "done" };
-}
-
 const TurnContent = memo(function TurnContent({
   turn,
   running,
@@ -7286,454 +7261,6 @@ const PluginViewCards = memo(function PluginViewCards({ tools, language, open, c
     return <div class="plugin-view-card" key={`${request.pluginId}:${request.viewId}`}><button class="plugin-view-card-preview" type="button" onClick={() => open(request)} aria-label={`${language === "zh" ? "查看" : "View"} ${title}`}><span class="plugin-view-card-main">{request.iconUrl && <span class="plugin-view-card-icon"><img src={request.iconUrl} alt="" /></span>}<span><b>{title}</b>{showPluginName && <small>{pluginName}</small>}</span></span><span class="plugin-view-card-open"><Eye />{language === "zh" ? "查看" : "View"}</span></button></div>;
   })}</div>;
 });
-
-function groupedTimeline(entries: NonNullable<Turn["timeline"]>) {
-  // One message's activity list is read again on every redraw of its turn, and the entry
-  // list itself is only ever replaced. Grouping the same list twice produced the same
-  // groups as new arrays to diff each time; grouping it once produces the same arrays, so
-  // nothing below them has to be redrawn at all.
-  const remembered = groupedTimelines.get(entries)
-  if (remembered) return remembered
-  const groups = readGroupedTimeline(entries)
-  groupedTimelines.set(entries, groups)
-  return groups
-}
-const groupedTimelines = new WeakMap<readonly unknown[], any[]>()
-// A turn without a timeline has no list of its own: sharing one empty list keeps the
-// grouping above keyed on something whose identity does not change every render.
-const noTimeline: NonNullable<Turn["timeline"]> = []
-function readGroupedTimeline(entries: NonNullable<Turn["timeline"]>) {
-  const result: any[] = [];
-  for (let index = 0; index < entries.length; index++) {
-    const entry = entries[index];
-    if (entry.type === "text" && isActionProgress(entry.text)) continue;
-    if (entry.type === "tool") {
-      const kind = toolGroupKind(entry.tool),
-        target = toolTarget(entry.tool);
-      const previous = result.at(-1);
-      const refreshesFailedEdit =
-        entry.tool.name === "read" &&
-        entry.tool.state === "done" &&
-        previous?.type === "tool-group" &&
-        previous.kind === "change" &&
-        previous.target === target &&
-        previous.tools.some(isRefreshableEditFailure);
-      if (refreshesFailedEdit) {
-        previous.tools.push(entry.tool);
-        previous.recovered = true;
-        continue;
-      }
-      const sameBatch = Boolean(
-        entry.tool.batchId && previous?.batchId === entry.tool.batchId,
-      );
-      const sameLogicalActivity =
-        previous?.type === "tool-group" &&
-        previous.kind === kind &&
-        (kind !== "change" || previous.target === target);
-      if (
-        previous?.type === "tool-group" &&
-        previous.kind === kind &&
-        (sameBatch || sameLogicalActivity)
-      )
-        previous.tools.push(entry.tool);
-      else
-        result.push({
-          type: "tool-group",
-          kind,
-          target,
-          batchId: entry.tool.batchId,
-          tools: [entry.tool],
-        });
-      continue;
-    }
-    result.push(entry);
-  }
-  return result;
-}
-
-function isActionProgress(text: string) {
-  const value = text.trim();
-  if (
-    /^(?:Running focused verification\.|Inspecting only the source ranges needed for the next change\.|Reading only the files needed for the next change\.|Applying the next coherent change\.|Recording evidence from the selected official sources\.)$/i.test(
-      value,
-    )
-  )
-    return true;
-  // Tool rows already show these intermediate actions. Keeping the model's
-  // slightly reworded narration between every read prevents related reads
-  // from collapsing into one useful activity group.
-  return (
-    value.length < 260 &&
-    /^(?:正在(?:读取|检查|定位|运行|执行|重新运行|修复|实施|准备修改)|类型检查已通过)/.test(
-      value,
-    )
-  );
-}
-function isShellInspection(tool: ToolEvent) {
-  if (!isShellTool(tool)) return false;
-  return /^(?:sed\s+-n|grep\b|rg\b|cat\b|head\b|tail\b|ls\b|find\b|wc\b)/i.test(shellCommand(tool));
-}
-function isVerificationRun(tool: ToolEvent) {
-  if (!isShellTool(tool)) return false;
-  return /(?:^|&&|;)\s*(?:npm|pnpm|yarn)\s+(?:test|run\s+(?:test|typecheck|build|lint))\b|(?:^|&&|;)\s*(?:npx\s+)?tsc\b|(?:^|&&|;)\s*node\s+--test\b|\b(?:vitest|jest|pytest)\b/i.test(shellCommand(tool));
-}
-function toolGroupKind(tool: ToolEvent) {
-  return tool.name === "web_search" || tool.name === "web_read" || tool.name === "web_history_read" || tool.name === "research_fanout"
-    ? "research"
-    : productToolPresentation(tool)?.kind === "background"
-      ? "background"
-      : tool.name === "attachment_save" || tool.name === "write" || tool.name === "edit" || tool.name === "edit_lines" || tool.name === "replace_all"
-        ? "change"
-        : isVerificationRun(tool)
-          ? "verification"
-          : isShellTool(tool) && !isShellInspection(tool)
-            ? "command"
-          : "inspection";
-}
-function isRefreshableEditFailure(tool: ToolEvent) {
-  return (
-    (tool.name === "edit" || tool.name === "edit_lines" || tool.name === "replace_all") &&
-    tool.state === "error" &&
-    /Expected one exact match, found (?:0|[2-9]\d*)/.test(tool.output || "")
-  );
-}
-function recoveredEditGroup(tools: ToolEvent[]) {
-  return (
-    tools.some(isRefreshableEditFailure) &&
-    tools.some(
-      (tool) =>
-        tool.name === "read" &&
-        tool.state === "done" &&
-        tools.some(
-          (failed) =>
-            isRefreshableEditFailure(failed) &&
-            toolTarget(failed) === toolTarget(tool),
-        ),
-    )
-  );
-}
-function isRecoveredBrowserConnectionFailure(tool: ToolEvent, tools: ToolEvent[]) {
-  if (
-    tool.state !== "error" ||
-    productToolPresentation(tool)?.kind !== "browser" ||
-    !/(?:not connected|connection (?:changed|closed)|unknown or released Browser Use session)/i.test(tool.output || "")
-  ) return false;
-  const index = tools.indexOf(tool);
-  return tools.slice(index + 1).some(
-    (later) => later.state === "done" && productToolPresentation(later)?.kind === "browser",
-  );
-}
-function attachmentToolName(tool: ToolEvent, id: string, names?: ReadonlyMap<string, string>) {
-  if (!names) return id
-  const known = names.get(id)
-  if (known) return known
-  try {
-    const output = JSON.parse(tool.output || '{}'), name = output?.attachment?.name || output?.details?.attachment?.name
-    if (typeof name === 'string' && name.trim()) return name.trim()
-  } catch {}
-  return 'attachment'
-}
-/*
- * A tool row's target is a pure reading of one tool record, and a record is replaced
- * when it changes rather than edited in place. Remembering the reading against the
- * record it came from turns every later render of the same row into a lookup — a
- * conversation redraws on every streamed token, and re-parsing the same inputs and
- * re-running the same compaction regexes on each of those redraws is what it was
- * spending its frames on.
- */
-function toolTarget(tool: ToolEvent, attachmentNames?: ReadonlyMap<string, string>) {
-  const remembered = toolTargets.get(tool)
-  if (remembered && remembered.attachmentNames === attachmentNames) return remembered.value
-  const value = readToolTarget(tool, attachmentNames)
-  toolTargets.set(tool, { attachmentNames, value })
-  return value
-}
-const toolTargets = new WeakMap<ToolEvent, { attachmentNames?: ReadonlyMap<string, string>; value: string }>()
-function readToolTarget(tool: ToolEvent, attachmentNames?: ReadonlyMap<string, string>) {
-  const product = productToolPresentation(tool);
-  if (product) return product.detail;
-  try {
-    const input = JSON.parse(tool.input || "{}");
-    return String(
-      tool.name === "web_search" || tool.name === "search"
-        ? webSearchQuery(input)
-        : tool.name === "web_read"
-          ? webReadUrl(input)
-          : tool.name === "research_fanout"
-            ? Array.isArray(input.questions) ? String(input.questions[0] || "").trim() : ""
-            : tool.name === "attachment_list"
-            ? "uploaded files"
-            : tool.name === "attachment_read" || tool.name === "attachment_view"
-              ? attachmentToolName(tool, input.attachment_id || "attachment", attachmentNames)
-          : tool.name === "mcp_list"
-            ? input.server || "configured MCP servers"
-            : tool.name === "mcp_call"
-              ? `${input.server || "MCP"}/${input.name || "tool"}`
-          : isShellTool(tool)
-            ? shellCommand(tool)
-            : input.path || ".",
-    ).trim();
-  } catch {
-    return tool.name;
-  }
-}
-function displayToolTarget(tool: ToolEvent, workspace: string, attachmentNames?: ReadonlyMap<string, string>) {
-  const remembered = displayedToolTargets.get(tool)
-  if (remembered && remembered.workspace === workspace && remembered.attachmentNames === attachmentNames) return remembered.value
-  const value = isShellTool(tool)
-    ? compactShellActivity(shellCommand(tool), workspace)
-    : compactActivityTarget(toolTarget(tool, attachmentNames), workspace)
-  displayedToolTargets.set(tool, { workspace, attachmentNames, value })
-  return value
-}
-const displayedToolTargets = new WeakMap<ToolEvent, { workspace: string; attachmentNames?: ReadonlyMap<string, string>; value: string }>()
-function actionGroupCopy(
-  tools: ToolEvent[],
-  kind: "research" | "inspection" | "command" | "change" | "verification" | "background",
-  language: UiLanguage,
-  workspace: string,
-  attachmentNames?: ReadonlyMap<string, string>,
-) {
-  const zh = language === "zh",
-    running = tools.some((tool) => tool.state === "running"),
-    recovered = recoveredEditGroup(tools),
-    browserOnly = tools.length > 0 && tools.every((tool) => productToolPresentation(tool)?.kind === "browser"),
-    pluginDiscoveryOnly = tools.length > 0 && tools.every((tool) => tool.name === "plugin_tool_search"),
-    cloudflareOnly = tools.length > 0 && tools.every((tool) => productToolPresentation(tool)?.kind === "cloudflare"),
-    backgroundOnly = tools.length > 0 && tools.every((tool) => productToolPresentation(tool)?.kind === "background"),
-    failures = tools.filter(
-      (tool) =>
-        tool.state === "error" &&
-        !(recovered && isRefreshableEditFailure(tool)),
-    ).length,
-    allFailed = summarizedFailureCount(failures, tools.length) > 0;
-  const activityTargets = tools.map((tool) => displayToolTarget(tool, workspace, attachmentNames)).filter(Boolean),
-    activityDetail = latestActivityDetail(activityTargets, tools.length, language),
-    activityMore = latestActivityDetail(activityTargets, tools.length, language, true),
-    rawTargets = [
-    ...new Set(
-      activityTargets,
-    ),
-  ], meaningfulTargets = rawTargets.filter(target => target !== "."),
-    targets = meaningfulTargets.length ? meaningfulTargets : rawTargets;
-  const visibleFailures = summarizedFailureCount(failures, tools.length),
-    failureText = visibleFailures
-    ? zh
-      ? `${visibleFailures} 次失败`
-      : `${visibleFailures} failed`
-    : "";
-  const detail = [
-    activityDetail,
-    failureText,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  if (kind === "change")
-    return {
-      title: zh
-        ? running
-          ? targets.length === 1
-            ? `正在修改 ${targets[0]}`
-            : targets.length > 1
-              ? `正在修改 ${targets.length} 个文件`
-              : "正在修改"
-          : recovered
-            ? `已刷新 ${targets[0] || "修改原文"}`
-            : allFailed
-              ? "修改未成功"
-              : targets.length === 1
-                ? `已修改 ${targets[0]}`
-                : `已修改 ${targets.length} 个文件`
-        : running
-          ? targets.length === 1
-            ? `Changing ${targets[0]}`
-            : targets.length > 1
-              ? `Changing ${targets.length} files`
-              : "Applying changes"
-          : recovered
-            ? `Refreshed ${targets[0] || "edit source"}`
-            : allFailed
-              ? "Changes failed"
-              : targets.length === 1
-                ? `Changed ${targets[0]}`
-                : `Changed ${targets.length} files`,
-      detail: recovered
-        ? zh
-          ? "原文已变化 · 已读取当前内容"
-          : "Source changed · current content loaded"
-        : [activityMore, failureText].filter(Boolean).join(" · "),
-    };
-  if (kind === "research")
-    {
-      const opened = new Set(tools.filter((tool) => tool.name === "web_read" && tool.state === "done").map(tool => toolTarget(tool)));
-      const reading = tools.some((tool) => tool.name === "web_read" && tool.state === "running"),
-        includesRead = tools.some((tool) => tool.name === "web_read"),
-        fanoutOnly = tools.length > 0 && tools.every((tool) => tool.name === "research_fanout");
-      if (fanoutOnly)
-        return {
-          title: zh
-            ? running
-              ? "正在并行调研"
-              : allFailed
-                ? "并行调研未成功"
-                : "已并行调研"
-            : running
-              ? "Researching in parallel"
-              : allFailed
-                ? "Parallel research failed"
-                : "Researched in parallel",
-          detail,
-        };
-      return {
-        title: zh
-          ? running
-            ? reading ? "正在读取网页" : "正在搜索网页"
-            : allFailed
-              ? includesRead ? "网页读取未成功" : "网页搜索未成功"
-            : opened.size
-              ? `已读取 ${opened.size} 个网页`
-              : "已搜索网页"
-          : running
-            ? reading ? "Reading web page" : "Searching web"
-            : allFailed
-              ? includesRead ? "Web page read failed" : "Web search failed"
-            : opened.size
-              ? `Read ${opened.size} web ${opened.size === 1 ? "page" : "pages"}`
-              : "Searched web",
-        detail,
-      };
-    }
-  if (kind === "command")
-    return {
-      title: zh
-        ? running
-          ? "正在运行命令"
-          : allFailed
-            ? "命令未成功"
-            : "命令已完成"
-        : running
-          ? "Running command"
-          : allFailed
-            ? "Command failed"
-            : "Command completed",
-      detail,
-    };
-      if (backgroundOnly)
-        {
-          const reading = tools.every((tool) => tool.name === "background_output"),
-            finished = tools.some((tool) => productToolPresentation(tool)?.title === "Process finished"),
-            started = tools.some((tool) => tool.name === "background_start"),
-            stopped = tools.some((tool) => tool.name === "background_stop");
-          return {
-            title: zh
-              ? running
-                ? "正在观察后台进程"
-                : allFailed
-                  ? "后台进程操作失败"
-                  : reading
-                    ? "已读取后台进程输出"
-                    : finished
-                      ? "进程执行完成"
-                    : started
-                      ? "已启动后台进程"
-                      : stopped
-                        ? "已停止后台进程"
-                        : "已更新后台进程"
-              : running
-                ? "Observing background processes"
-                : allFailed
-                  ? "Background process operation failed"
-                  : reading
-                    ? "Read background process output"
-                    : finished
-                      ? "Process finished"
-                    : started
-                      ? "Started background process"
-                      : stopped
-                        ? "Stopped background process"
-                        : "Updated background processes",
-            detail: [activityDetail, failureText].filter(Boolean).join(" · "),
-          };
-        }
-  if (kind === "inspection")
-    {
-      if (pluginDiscoveryOnly) return {
-        title: zh
-          ? running ? "正在准备插件工具" : allFailed ? "插件工具准备失败" : "已准备插件工具"
-          : running ? "Preparing plugin tools" : allFailed ? "Plugin tool preparation failed" : "Prepared plugin tools",
-        detail: [activityMore, failureText].filter(Boolean).join(" · "),
-      };
-      if (cloudflareOnly) return {
-        title: zh
-          ? running ? "正在查询 Cloudflare" : allFailed ? "Cloudflare 查询失败" : "已查询 Cloudflare"
-          : running ? "Querying Cloudflare" : allFailed ? "Cloudflare query failed" : "Queried Cloudflare",
-        detail,
-      };
-      if (browserOnly) return {
-        title: zh
-          ? running
-            ? "正在检查预览页面"
-            : allFailed
-              ? "预览页面检查失败"
-              : "已检查预览页面"
-          : running
-            ? "Inspecting preview page"
-            : allFailed
-              ? "Preview page inspection failed"
-              : "Inspected preview page",
-        detail,
-      };
-      const reads = tools.filter((tool) => tool.name === "read" || tool.name === "read_pdf" || tool.name === "attachment_read" || tool.name === "attachment_view" || tool.name === "attachment_list").length,
-        searches = tools.length - reads,
-        targetAlreadyInTitle = Boolean(reads && !searches && targets.length === 1);
-      return {
-        title: zh
-          ? running
-            ? "正在读取或搜索代码"
-            : allFailed
-              ? "读取或搜索未成功"
-            : reads && !searches
-              ? reads === 1 && targets[0]
-                ? `已读取 ${targets[0]}`
-                : targets.length === 1
-                  ? `已读取 ${targets[0]} ${reads} 次`
-                  : `已读取 ${targets.length} 个文件（${reads} 次）`
-              : `已完成 ${tools.length} 项读取/搜索`
-          : running
-            ? "Reading or searching code"
-            : allFailed
-              ? "Read or search failed"
-            : reads && !searches
-              ? reads === 1 && targets[0]
-                ? `Read ${targets[0]}`
-                : targets.length === 1
-                  ? `Read ${targets[0]} ${reads} times`
-                  : `Read ${targets.length} files (${reads} reads)`
-              : tools.length === 1
-                ? "Completed 1 read/search action"
-                : `Completed ${tools.length} read/search actions`,
-        detail: [targetAlreadyInTitle ? activityMore : activityDetail, failureText].filter(Boolean).join(" · "),
-      };
-    }
-  return {
-    title: zh
-      ? running
-        ? "正在验证"
-        : allFailed
-          ? "验证未通过"
-          : "验证已完成"
-      : running
-        ? "Verifying"
-        : allFailed
-          ? "Verification failed"
-          : "Verification completed",
-    detail: [
-      activityDetail,
-      !running && !allFailed ? verificationActivityResult(tools.map(tool => tool.output || ""), language) : "",
-      failureText,
-    ].filter(Boolean).join(" · "),
-  };
-}
 
 const ActionGroup = memo(function ActionGroup({
   tools: sourceTools,
@@ -8282,36 +7809,6 @@ async function renderMermaid(source: string) {
 function normalizeMermaid(source: string) {
   return source.replace(/^\s*(?:style|classDef)\s+.+$/gim, "").trim();
 }
-const bareUrlCjkBoundary =
-  /(https?:\/\/[^\s<>"'`、，。；：！？（）【】《》「」『』〈〉]+)(?=[、，。；：！？（）【】《》「」『』〈〉])/g;
-
-function separateBareUrlBoundaries(line: string) {
-  // Marked otherwise consumes CJK punctuation and the following URL as one
-  // autolink. The zero-width HTML boundary gives it an explicit URL endpoint
-  // without adding visible spacing before the punctuation.
-  return line
-    .split(/(`+[^`]*`+)/g)
-    .map((part, index) =>
-      index % 2 ? part : part.replace(bareUrlCjkBoundary, "$1<wbr>"),
-    )
-    .join("");
-}
-
-function normalizeMarkdown(text: string) {
-  let fenced = false;
-  const normalized = text
-    .split("\n")
-    .map((line) => {
-      if (/^\s*```/.test(line)) {
-        fenced = !fenced;
-        return line;
-      }
-      return fenced ? line : separateBareUrlBoundaries(line);
-    })
-    .join("\n");
-  return fenced ? `${normalized}\n\`\`\`` : normalized;
-}
-
 function localPathCandidate(value: string) {
   const candidate = value.trim();
   if (!candidate || candidate.includes('\n')) return '';
@@ -10398,41 +9895,7 @@ function relative(time: number, language: UiLanguage = "en") {
         ? `${Math.floor(seconds / 3600)}h`
         : `${Math.floor(seconds / 86400)}d`;
 }
-function taskGroups(tasks: Task[], runningTasks: Record<string, string>) {
-  const groups = new Map<string, Task[]>();
-  for (const task of tasks.filter(item => !item.purpose))
-    groups.set(task.workspace, [...(groups.get(task.workspace) || []), task]);
-  const ranked = [...groups]
-      .filter(([workspace]) => workspace)
-      .sort(
-        (a, b) =>
-          Math.max(...b[1].map((task) => sidebarTaskRecency(task, runningTasks))) -
-          Math.max(...a[1].map((task) => sidebarTaskRecency(task, runningTasks))),
-      )
-      .map(([workspace, tasks]) => ({ workspace, tasks })),
-    loose = groups.get("");
-  return loose ? [...ranked, { workspace: "", tasks: loose }] : ranked;
-}
-/** Recents are the long tail of standalone work and page by 50; a project stays a short, scannable list. */
-const recentsTaskPageSize = 50,
-  workspaceTaskPageSize = 5;
-function sidebarTaskPageSize(workspace: string) { return workspace ? workspaceTaskPageSize : recentsTaskPageSize; }
 function sidebarTaskGroupKey(workspace: string, archived: boolean) { return `${archived ? 'archived' : 'active'}:${workspace || 'recents'}`; }
-function turnTools(turn: Turn) {
-  // A tool list is read several times per redraw of one turn. When a turn carries its tools
-  // in its timeline the reading is a new array each time, which would make every row below
-  // it look changed; the turn itself is only replaced when it changes, so one reading per
-  // turn is enough.
-  if (turn.tools?.length) return turn.tools;
-  const remembered = turnToolLists.get(turn);
-  if (remembered) return remembered;
-  const tools = turn.timeline?.length
-    ? (turn.timeline || []).flatMap((entry) => entry.type === "tool" ? [entry.tool] : [])
-    : [];
-  turnToolLists.set(turn, tools);
-  return tools;
-}
-const turnToolLists = new WeakMap<Turn, ToolEvent[]>()
 /** A conversation's activity log, read from the store when a reader needs it. */
 async function withTimeline(task: Task): Promise<Task> {
   const timelines = await window.shun.taskTimeline(task.id);
@@ -10868,23 +10331,11 @@ function ContextMeter({
   language: UiLanguage;
 }) {
   const zh = language === "zh",
-    configuredOutput = Math.min(
-      Math.max(1, maxOutputTokens),
-      modelWindow / 2,
-    ),
-    initialBudgetTokens = Math.max(
-      2_000,
-      modelWindow - configuredOutput - 4_096,
-    ),
+    { used, budget, percent, remaining } = contextMeterValues(value, modelWindow, maxOutputTokens),
     [open, setOpen] = useState(false),
     root = useRef<HTMLDivElement>(null),
-    used = value ? contextTokens(value) : 0,
-    budget = value?.budgetTokens ||
-      (value ? Math.ceil(value.budgetCharacters / 2.5) : initialBudgetTokens),
-    percent = Math.min(100, Math.round((used / Math.max(1, budget)) * 100)),
     previousPercent = useRef(percent),
     previousAngle = previousPercent.current * 3.6,
-    remaining = Math.max(0, budget - used),
     breakdown = value?.breakdown,
     // The MCP bridge row only appears when this session has a bridge: without
     // configured MCP servers a permanent 0 reports nothing about the context.
@@ -10988,13 +10439,6 @@ function ContextMeter({
       )}
     </div>
   );
-}
-function compactCount(value: number) {
-  return value >= 1_000_000
-    ? `${(value / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`
-    : value >= 1000
-    ? `${(value / 1000).toFixed(1).replace(/\.0$/, "")}K`
-    : String(value);
 }
 function thinkingLabel(phase: string, language: UiLanguage) {
   return /^(?:Thinking|Working)$/.test(phase)

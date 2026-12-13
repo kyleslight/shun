@@ -222,7 +222,8 @@ test('background process tools keep canonical identities and meaningful targets 
 })
 
 test('browser activity summaries distinguish local pages from Chrome tabs', async () => {
-  const app = await import('node:fs/promises').then(fs => fs.readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8'))
+  const app = await import('node:fs/promises').then(fs => fs.readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8')) +
+    await import('node:fs/promises').then(fs => fs.readFile(new URL('../renderer/src/activity-display.ts', import.meta.url), 'utf8'))
   assert.match(app, /browserOnly = tools\.length > 0[\s\S]*正在检查预览页面[\s\S]*已检查预览页面/)
   assert.match(app, /backgroundOnly = tools\.length > 0[\s\S]*已读取后台进程输出[\s\S]*Read background process output/)
   assert.match(app, /productToolPresentation\(tool\)\?\.kind === "background"\s*\?\s*"background"/)
@@ -260,7 +261,8 @@ test('attachments expose one content-aware read tool while legacy view events re
 })
 
 test('repeated reads of one attachment are not presented as multiple files', async () => {
-  const app = await import('node:fs/promises').then(fs => fs.readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8'))
+  const app = await import('node:fs/promises').then(fs => fs.readFile(new URL('../renderer/src/app.tsx', import.meta.url), 'utf8')) +
+    await import('node:fs/promises').then(fs => fs.readFile(new URL('../renderer/src/activity-display.ts', import.meta.url), 'utf8'))
   // Read once per conversation rather than once per redraw: it is a prop of every row.
   assert.match(app, /new Map\(\[\.\.\.attachments, \.\.\.visible\.flatMap/)
   assert.match(app, /attachmentToolName\(tool, input\.attachment_id \|\| "attachment", attachmentNames\)/)

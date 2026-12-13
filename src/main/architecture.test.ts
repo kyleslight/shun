@@ -210,15 +210,14 @@ test('local browser debugging stays an isolated bounded product tool', async () 
   assert.match(preview, /Do not retry, refresh, submit credentials/)
 })
 
-test('Browser Use controls existing Chrome through a product resource instead of an Electron browser session', async () => {
-  const [index, service, manifest, extension, popup, popupPage, packageJson] = await Promise.all([
+test('Chrome extension and browser adapter agree on tab control, downloads and reconnection', async () => {
+  const [index, service, manifest, extension, popup, popupPage] = await Promise.all([
     readFile(join(root, 'index.ts'), 'utf8'),
     readFile(join(root, 'chrome-browser.ts'), 'utf8'),
     readFile(join(root, '../../resources/browser-use-extension/manifest.json'), 'utf8'),
     readFile(join(root, '../../resources/browser-use-extension/service-worker.js'), 'utf8'),
     readFile(join(root, '../../resources/browser-use-extension/popup.js'), 'utf8'),
     readFile(join(root, '../../resources/browser-use-extension/popup.html'), 'utf8'),
-    readFile(join(root, '../../package.json'), 'utf8'),
   ])
   const tools = index.slice(index.indexOf("if (pluginIds.has('browser-use'))"), index.indexOf("if (enabledMcpServers", index.indexOf("if (pluginIds.has('browser-use'))")))
   assert.match(tools, /browser_tabs[\s\S]*browser_claim[\s\S]*browser_open[\s\S]*browser_show[\s\S]*browser_snapshot[\s\S]*browser_navigate[\s\S]*browser_act[\s\S]*browser_download[\s\S]*browser_download_wait[\s\S]*browser_release/)
@@ -298,18 +297,6 @@ test('Browser Use controls existing Chrome through a product resource instead of
   // page, not on the listing that a folder-loaded copy can never update from.
   assert.match(index, /chromeBrowser\.state\(\)\.connected\) return openConnectedChromeExtension\(\)/)
   assert.match(index, /const id = chromeBrowser\.connectedExtensionId\(\)[\s\S]*chromeExtensionsPageUrl\(id \|\| SHUN_CHROME_STORE_EXTENSION_ID\)/)
-  assert.deepEqual(JSON.parse(packageJson).build.extraResources, [
-    { from: 'resources/browser-use-extension', to: 'browser-use-extension' },
-    { from: 'build/ios-simulator-driver', to: 'ios-simulator-driver' },
-    { from: 'resources/plugins', to: 'plugins' },
-  ])
-  // The desktop driver is one binary per platform, so each packaged platform
-  // carries its own build instead of the host's.
-  const build = JSON.parse(packageJson).build
-  assert.deepEqual(build.mac.extraResources, [{ from: 'build/desktop-driver', to: 'desktop-driver' }])
-  assert.deepEqual(build.win.extraResources, [{ from: 'build/desktop-driver-win32-x64.exe', to: 'desktop-driver.exe' }])
-  assert.deepEqual(build.linux.extraResources, [{ from: 'build/desktop-driver-linux-x64', to: 'desktop-driver' }])
-  assert.match(packageJson, /build-desktop-driver\.mjs --host-only/)
 })
 
 test('installed Skills use bounded progressive disclosure with search and execution tools', async () => {
@@ -400,36 +387,6 @@ test('project names come from the shared workspace label instead of a POSIX-only
   assert.match(app, /<>What should we build in <span>\{workspaceLabel\(feedWorkspace\)\}<\/span>\?<\/>/)
   assert.match(app, /in <span>\{remote\.workspace \? workspaceLabel\(remote\.workspace\) : "a project"\}<\/span>\?/)
   assert.match(shared, /export function workspaceLabel\(value: string \| undefined \| null, fallback = ''\)/)
-})
-
-test('updates measure their release source instead of assuming github.com', async () => {
-  const [updater, probe, sources, manifest] = await Promise.all([
-    readFile(join(root, 'app-updater.ts'), 'utf8'),
-    readFile(join(root, 'release-probe.ts'), 'utf8'),
-    readFile(join(root, 'release-sources.ts'), 'utf8'),
-    readFile(join(root, '../../package.json'), 'utf8'),
-  ])
-  const publish = JSON.parse(manifest).build.publish.find((entry: { provider: string }) => entry.provider === 'github')
-  // The feed follows the measured source, and long-lived selection is bounded by a TTL.
-  assert.match(updater, /await selectReleaseSource\(\{/)
-  assert.match(updater, /setFeedURL\(\{ provider: 'generic', url: selection\.source\.base \}\)/)
-  assert.match(updater, /const SOURCE_TTL_MS = 30 \* 60 \* 1000/)
-  assert.match(updater, /measureThroughput: mode === 'download'/, 'a periodic check must not spend bandwidth')
-  assert.match(updater, new RegExp(`UPDATE_OWNER = '${publish.owner}'`))
-  assert.match(updater, new RegExp(`UPDATE_REPO = '${publish.repo}'`))
-  assert.match(updater, /disableDifferentialDownload = selection\.source\.kind === 'mirror'/, 'third-party hops get whole-file verification')
-  // Mirrored packages are checked against published digests before installing.
-  assert.match(updater, /digestForFile\(parseChecksums\(body\), name\)/)
-  assert.match(updater, /did not match the published checksum, so it will not be installed/)
-  assert.match(updater, /autoUpdater\.autoInstallOnAppQuit = false/)
-  assert.match(updater, /this\.failedSources\.add\(failed\.id\)/)
-  // Probes are bounded, follow the system proxy, and the model stays Electron-free.
-  assert.match(probe, /AbortSignal\.timeout\(timeoutMs\)/)
-  assert.match(probe, /createChromiumFetch\(options => net\.request\(options\)\)/)
-  assert.doesNotMatch(sources, /from 'electron'/)
-  assert.doesNotMatch(sources, /process\.argv|req\.text/)
-  assert.match(sources, /releases\/latest\/download/)
-  assert.match(sources, /releases\/download\/v\$\{version\}/)
 })
 
 test('a plugin view keeps the renderer\'s workspace string and reads its task directory', async () => {

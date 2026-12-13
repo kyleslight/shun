@@ -40,9 +40,9 @@ test('standalone installer works without npm, quotes custom paths, and refuses a
 test('CLI manifest excludes the desktop shell and uses one public executable', async () => {
   const manifest = JSON.parse(await readFile(join(root, 'packages/shun/package.template.json'), 'utf8'))
   assert.equal(manifest.name, '@shunagent/shun')
-  assert.deepEqual(manifest.bin, { shun: 'bin/shun.mjs' })
-  assert.equal(manifest.dependencies.electron, undefined)
-  assert.equal(manifest.dependencies['electron-updater'], undefined)
+  assert.deepEqual(manifest.bin, { shun: 'bin/shun' })
+  assert.deepEqual(manifest.files, [manifest.bin.shun, 'README.md', 'LICENSE'])
+  assert.deepEqual(Object.keys(manifest.dependencies ?? {}), [])
 })
 
 test('release staging requires every platform at the same version with matching checksums', { skip: process.platform === 'win32' }, async () => {

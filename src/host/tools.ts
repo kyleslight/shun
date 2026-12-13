@@ -1,3 +1,6 @@
+import { resolve } from 'node:path'
+import type { AttachmentStore } from '../main/attachments.ts'
+import { readAttachmentForModel } from '../main/attachment-model-read.ts'
 import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent'
 import { Type } from 'typebox'
 import { createShellTool } from '../main/shell-tool.ts'
@@ -26,4 +29,34 @@ export function hostTools(task: HostTask, runId: string, background: BackgroundT
     }),
   )
   return tools
+}
+
+export function hostAttachmentTools(store: AttachmentStore, taskId: string, cwd: string): ToolDefinition[] {
+  const result = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value) }], details: undefined })
+  return [
+    defineTool({
+      name: 'attachment_list', label: 'List attachments', description: 'List attachments in this task with their stable IDs.',
+      parameters: Type.Object({}), execute: async () => result(await store.list(taskId)),
+    }),
+    defineTool({
+      name: 'attachment_read', label: 'Read attachment', description: 'Read a task attachment by ID. Use semantic reading for documents, or visual or OCR mode for one PDF page.',
+      parameters: Type.Object({
+        attachment_id: Type.String(),
+        mode: Type.Optional(Type.Union([Type.Literal('semantic'), Type.Literal('ocr'), Type.Literal('visual')])),
+        page: Type.Optional(Type.Integer({ minimum: 1 })),
+        region: Type.Optional(Type.Array(Type.Number({ minimum: 0, maximum: 1 }), { minItems: 4, maxItems: 4 })),
+        query: Type.Optional(Type.String()), sheet: Type.Optional(Type.String()),
+        start_page: Type.Optional(Type.Integer({ minimum: 1 })), end_page: Type.Optional(Type.Integer({ minimum: 1 })),
+        max_chars: Type.Optional(Type.Integer({ minimum: 1000, maximum: 20000 })), offset_chars: Type.Optional(Type.Integer({ minimum: 0 })),
+      }),
+      execute: async (_, args) => readAttachmentForModel(store, taskId, args.attachment_id, {
+        ...args, startPage: args.start_page, endPage: args.end_page, maxChars: args.max_chars, offsetChars: args.offset_chars,
+      }),
+    }),
+    defineTool({
+      name: 'attachment_save', label: 'Save attachment', description: 'Save an original task attachment by ID to a new file.',
+      parameters: Type.Object({ attachment_id: Type.String(), path: Type.String({ minLength: 1 }) }),
+      execute: async (_, args) => result(await store.save(taskId, args.attachment_id, resolve(cwd, args.path))),
+    }),
+  ]
 }
