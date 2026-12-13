@@ -10,13 +10,17 @@ import {setTimeout as sleep} from 'node:timers/promises'
 import {tmpdir} from 'node:os'
 import {resolve,join} from 'node:path'
 
-test('Native CLI and service share an isolated durable task journal', {timeout:20000},async t=>{
+test('Native CLI and service share an isolated durable task journal', {timeout:process.platform==="win32"?120000:30000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'shun-rust-'))
-  const exe=resolve(process.env.SHUN_TEST_BIN||'packages/native/target/release/shun')
-  const cli=async(...args)=>(await promisify(execFile)(exe,args,{cwd:root,env:{...process.env,SHUN_HOME:root,SHUN_USER_DATA:root,SHUN_API_KEY:'fixture'}})).stdout
+  const exe=resolve(process.env.SHUN_TEST_BIN||'packages/native/target/release/shun'+(process.platform==='win32'?'.exe':''))
+  const cli=async(...args)=>{
+    if(process.env.CI) t.diagnostic('CLI '+args[0]+' '+(args.at(-1)??''))
+    return (await promisify(execFile)(exe,args,{cwd:root,timeout:30000,env:{...process.env,SHUN_HOME:root,SHUN_USER_DATA:root,SHUN_API_KEY:'fixture'}})).stdout
+  }
   const rpc=async(method,input={})=>{
     const address=join(root,'native','rpc')
     const socket=createConnection(process.platform==='win32' ? '\\\\.\\pipe\\shun-'+await readFile(address,'utf8') : address)
+    socket.setTimeout(10000,()=>socket.destroy(Error("RPC timeout: "+method)))
     socket.write(JSON.stringify({method,input})+'\n')
     const chunks=[]
     for await (const b of socket) chunks.push(b)
