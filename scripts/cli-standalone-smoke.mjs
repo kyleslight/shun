@@ -32,10 +32,10 @@ const provider = createServer(async (req, res) => {
   res.end(`data: ${JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`)
 })
 try {
-  await execute('tar', ['-xf', archive, '-C', temporary])
+  if(process.argv[2] !== '--installed') await execute('tar', ['-xf', archive, '-C', temporary])
   await mkdir(workspace)
-  const executable = join(temporary, 'shun', process.platform === 'win32' ? 'shun.exe' : 'shun')
-  const options = { cwd: workspace, env: { ...process.env, SHUN_HOME: home, SHUN_USER_DATA: home, SHUN_API_KEY: "fixture", PATH: process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32') : '/usr/bin:/bin' }, timeout: 30000 }
+  const executable = process.argv[2] === '--installed' ? resolve(process.argv[3]) : join(temporary, 'shun', process.platform === 'win32' ? 'shun.exe' : 'shun')
+  const options = { cwd: workspace, env: { ...process.env, SHUN_HOME: home, SHUN_USER_DATA: home, SHUN_API_KEY: "fixture", PATH: process.argv[2] === '--installed' ? process.env.PATH : process.platform === 'win32' ? join(process.env.SystemRoot || 'C:\\Windows', 'System32') : '/usr/bin:/bin' }, timeout: 30000 }
   assert.match((await execute(executable, ['--version'], options)).stdout, /^Shun /)
   // Simultaneous initial clients must settle on one service owner.
   await Promise.all([execute(executable, ['tasks'], options), execute(executable, ['tasks'], options)])
@@ -53,7 +53,7 @@ try {
     await new Promise(resolve => setTimeout(resolve, 100))
   }
   assert.equal(servicePid, undefined, 'service must shut down cleanly')
-  console.log('Standalone smoke passed: no system Node/npm, simultaneous startup, provider configuration, real session execution, task persistence, graceful shutdown.')
+  console.log(process.argv[2] === '--installed' ? 'Installed npm smoke passed.' : 'Standalone smoke passed: no system Node/npm, simultaneous startup, provider configuration, real session execution, task persistence, graceful shutdown.')
 } finally {
   if (servicePid) try { process.kill(servicePid, 'SIGTERM') } catch {}
   provider.closeAllConnections()

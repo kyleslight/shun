@@ -46,8 +46,9 @@ writeFileSync(app + '/Contents/Info.plist', `<?xml version="1.0" encoding="UTF-8
 </dict></plist>`)
 run('codesign', '--force', '--deep', '--sign', '-', app)
 if (signingKey) {
+  const options = process.env.SHUN_DISTRIBUTION === '1' ? ['--timestamp', '--options', 'runtime'] : ['--timestamp=none']
   for (const target of [resources+'/desktop-driver', resources+'/ios-simulator-driver', bin+'/ShunPairing', bin+'/shun', app]) {
-    run('codesign', '--force', '--timestamp=none', '--sign', signingKey, target)
+    run('codesign', '--force', ...options, '--sign', signingKey, target)
   }
 }
 run('codesign', '--verify', '--deep', '--strict', app)

@@ -6,6 +6,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync 
 import { homedir } from "node:os"
 import { basename, dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { macInstaller, prepareDesktop, verifyFeeds, packCli } from "./native-installers.mjs"
 import { nextPatchVersion } from "./release-version.mjs"
 import { stageCliRelease } from "./cli-release.mjs"
 import { identicalManifestAsset, missingRelease, needsVersionPush, retrySync, transientFailure } from "./release-resume.mjs"
@@ -135,24 +136,29 @@ if (uploadOnly) {
 } else if (reusableBuild(buildStamp, version, headCommit)) {
   console.log(`\nShun ${version} is already packaged from ${headCommit.slice(0, 7)}. Uploading that build instead of packaging it again.\n`)
 } else {  console.log(`\nBuilding Shun ${version} for macOS, Windows, and Linux...\n`)
+  if (!process.env.SHUN_DESKTOP_ARTIFACTS_DIR) fail("Native desktop binaries are required.")
+  run("pnpm", ["run","build:cli"])
   run("pnpm", ["test"])
   run("pnpm", ["run", "typecheck"])
+  const notarize = Boolean(signingIdentity && notarizationReady)
+  if (notarize) process.env.SHUN_DISTRIBUTION = "1"
   run("pnpm", ["run", "build"])
-
+  run(process.execPath, ["scripts/build-desktop-driver.mjs"])
   cleanReleaseDirectory()
-  const macArguments = ["--mac", "dmg", "zip", "--arm64"]
-  if (signingIdentity && notarizationReady) macArguments.push("--config.mac.notarize=true")
-  buildPlatform("macOS (Apple Silicon)", macArguments, "macos")
-  buildPlatform("Windows", ["--win", "nsis", "--x64"], "windows")
-  buildPlatform("Linux", ["--linux", "AppImage", "deb", "--x64"], "linux")
+  try {
+    await macInstaller(version, releaseRoot, notarize)
+    await waitForNativeBuilds()
+    buildPlatform("Windows", ["--win", "nsis", "--x64"], "windows", prepareDesktop("win32",version,releaseRoot))
+    buildPlatform("Linux", ["--linux", "AppImage", "deb", "--x64"], "linux", prepareDesktop("linux",version,releaseRoot))
+    verifyFeeds(releaseRoot,version)
+  } catch(error) { fail(error.message) }
 }
 
 if (withCli && !uploadOnly) {
   if (!process.env.SHUN_CLI_ARTIFACTS_DIR) fail("--with-cli requires SHUN_CLI_ARTIFACTS_DIR containing all four verified standalone CLI archives.")
   try { stageCliRelease(resolve(process.env.SHUN_CLI_ARTIFACTS_DIR), join(releaseRoot, "cli"), version, root) }
   catch (error) { fail(error instanceof Error ? error.message : String(error)) }
-  run("pnpm", ["run", "build:cli"])
-  run("npm", ["pack", "./packages/shun", "--pack-destination", join(releaseRoot, "cli")])
+  try { packCli(join(releaseRoot,"cli"),version) } catch(error) { fail(error.message) }
 }
 const artifacts = collectArtifacts(releaseRoot)
 if (artifacts.length === 0) {
@@ -192,11 +198,32 @@ console.log(`\n${draft ? "Prepared draft" : "Published"} ${tag} at https://githu
 // was a line of code.
 if (!draft) notifyMaintainer(tag, version, artifacts)
 
-function buildPlatform(label, platformArguments, outputDirectory) {
+async function waitForNativeBuilds() {
+  const directory = process.env.SHUN_DESKTOP_ARTIFACTS_DIR
+  const deadline = Date.now() + Number(process.env.SHUN_BUILD_WAIT_SECONDS || 0) * 1000
+  const files = ['desktop-Windows/SHA256SUMS', 'desktop-Linux/SHA256SUMS'].map(file => join(directory, file))
+  if (withCli) {
+    for (const file of ['darwin-arm64.tar.gz', 'darwin-x64.tar.gz', 'linux-x64.tar.gz', 'win32-x64.zip']) {
+      files.push(join(process.env.SHUN_CLI_ARTIFACTS_DIR, 'shun-cli-' + file + '.sha256'))
+    }
+  }
+  let previous
+  while (true) {
+    const missing = files.filter(path => !existsSync(path)).join(', ')
+    if (!missing) return
+    if (!(Date.now() < deadline)) fail('Missing native artifacts: ' + missing)
+    if (previous !== missing) console.log('Waiting for ' + missing)
+    previous = missing
+    await new Promise(resolve => setTimeout(resolve, 5000))
+  }
+}
+
+function buildPlatform(label, platformArguments, outputDirectory, prepackaged) {
   console.log(`\nPackaging ${label}...\n`)
   run("pnpm", [
     "exec",
     "electron-builder",
+    "--config", "scripts/installer-config.json", "--prepackaged", prepackaged,
     ...platformArguments,
     `--config.directories.output=release/${outputDirectory}`,
     "--publish",
@@ -827,6 +854,7 @@ function warn(message) {
  * by the time this runs, and a missing notifier cannot un-publish it.
  */
 function notifyMaintainer(tag, version, assets) {
+  if (process.env.SHUN_SKIP_NOTIFICATION === "1") return
   const sender = join(homedir(), ".shun", "skills", "mail-notify", "scripts", "send_mail.py")
   const installers = assets.filter(asset => /\.(dmg|zip|exe|deb|AppImage)$/.test(asset)).map(asset => basename(asset))
   const text = [

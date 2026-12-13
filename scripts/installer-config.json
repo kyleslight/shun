@@ -1,0 +1,52 @@
+{
+  "appId": "com.shun.harness",
+  "productName": "Shun",
+  "publish": [
+    {
+      "provider": "github",
+      "owner": "kyleslight",
+      "repo": "shun"
+    }
+  ],
+  "win": {
+    "icon": "resources/app-icon.png",
+    "target": [
+      {
+        "target": "nsis",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "artifactName": "Shun-Setup-${version}-${arch}.${ext}"
+  },
+  "linux": {
+    "icon": "resources/app-icon.png",
+    "category": "Development",
+    "maintainer": "Shun",
+    "syncDesktopName": true,
+    "target": [
+      {
+        "target": "AppImage",
+        "arch": [
+          "x64"
+        ]
+      },
+      {
+        "target": "deb",
+        "arch": [
+          "x64"
+        ]
+      }
+    ],
+    "artifactName": "Shun-${version}-${arch}.${ext}"
+  },
+  "nsis": {
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true
+  },
+  "npmRebuild": false,
+  "electronVersion": "43.4.0"
+}
