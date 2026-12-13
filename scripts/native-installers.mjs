@@ -24,7 +24,12 @@ export function prepareDesktop(target,version,release) {
   mkdirSync(join(destination,'bin'), {recursive:true})
   for(const [file,output] of [['shun-desktop',win?'Shun.exe':'shun'],['shun','bin/shun'+suffix]]){
     const path = join(source,file+suffix)
-    if (!read(join(source,'SHA256SUMS')).split(/\r?\n/).includes(digest(path)+'  '+file+suffix)) throw Error('Invalid binary digest for '+path)
+    const hash = digest(path)
+    const lines = read(join(source,'SHA256SUMS')).split(/\r?\n/)
+    // sha256sum marks binary mode with '*' on Windows and text mode with a space.
+    if (!lines.includes(hash+' *'+file+suffix) && !lines.includes(hash+'  '+file+suffix)) {
+      throw Error('Invalid binary digest for '+path)
+    }
     const info = capture('file',path)
     if (!(win?/PE32\+.*x86-64/:/ELF 64-bit.*x86-64/).test(info)) throw Error(info)
     copyFileSync(path,join(destination,output))
