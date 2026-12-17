@@ -32,6 +32,34 @@ fn desktop_session() -> anyhow::Result<()> {
         let state = app.request(&json!({"op":op,"id":id}))?;
         assert_eq!(state["turns"], json!([]));
     }
+    let standalone = app.request(&json!({"op":"create","workspace":""}))?;
+    app.request(&json!({"op":"open","id":standalone}))?;
+    let folder = std::path::Path::new(&home)
+        .join("standalone")
+        .join(standalone.as_str().unwrap());
+    std::fs::create_dir_all(&folder)?;
+    let views = json!({"op":"workspace","id":standalone});
+    assert_eq!(app.request(&views)?["preview"], false);
+    std::fs::write(
+        folder.join("index.html"),
+        "<title>Preview</title><p>Loaded</p>",
+    )?;
+    let available = app.request(&views)?;
+    assert_eq!(available["preview"], true);
+    assert_eq!(available["files"], false);
+    assert_eq!(available["review"], false);
+    assert_eq!(available["terminal"], false);
+    for op in ["review", "browse", "patch"] {
+        assert!(app.request(&json!({"op":op,"id":standalone})).is_err());
+    }
+    if std::env::var_os("SHUN_TEST_BROWSER").is_some() {
+        let page = app.request(&json!({"op":"browser-preview","id":standalone}))?;
+        assert_eq!(page["title"], "Preview");
+        assert!(page["screenshot"].as_str().unwrap().starts_with("iVBOR"));
+    }
+    std::fs::remove_file(folder.join("index.html"))?;
+    assert_eq!(app.request(&views)?["preview"], false);
+    app.request(&json!({"op":"open","id":id}))?;
     let (tx, rx) = mpsc::channel();
     let (out, frames) = async_channel::bounded(4);
     let worker = std::thread::spawn(move || terminal::run(rx, &out));

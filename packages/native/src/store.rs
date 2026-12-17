@@ -34,6 +34,9 @@ pub struct State {
     pub tasks: HashMap<String, V>,
     pub config: V,
     pub active: HashMap<String, Live>,
+    pub hosts: HashMap<String, preview_host::Host>,
+    pub previews: HashMap<String, preview::Page>,
+    pub preview_locks: HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
     pub jobs: HashMap<String, V>,
     pub stopping: bool,
     pub checkpoints: HashMap<String, continuity::Checkpoint>,
@@ -179,6 +182,9 @@ impl State {
             memories,
             schedules,
             active: HashMap::new(),
+            hosts: HashMap::new(),
+            previews: HashMap::new(),
+            preview_locks: HashMap::new(),
             jobs: HashMap::new(),
             stopping: false,
         })
@@ -279,6 +285,8 @@ impl State {
         }
         self.event(id, json!({"type":"metadata","task":t}))?;
         if t["deleted"] == true {
+            self.previews.remove(id);
+            self.hosts.remove(id);
             self.tasks.remove(id);
             self.histories.remove(id);
             self.checkpoints.remove(id);

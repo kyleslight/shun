@@ -37,6 +37,8 @@ pub fn visible(s: &State, id: &str, personal: bool) -> V {
                 | "bash"
                 | "edit"
                 | "write"
+                | "browser_debug"
+                | "browser_preview_act"
                 | "memory_search"
                 | "memory_update"
                 | "topic_read"
@@ -104,8 +106,17 @@ pub fn search(s: &mut State, id: &str, all: &V, args: &V) -> Result<String> {
             && text(args, "plugin").chars().count() <= 120,
         "Invalid discovery arguments"
     );
-    let hits = rank(all, query, limit as usize);
-    if hits.is_empty() || !matches!(owner.as_str(), "" | "shun" | "shunproduct") {
+    let mut hits = rank(all, query, all.as_array().unwrap().len());
+    if owner == "browserpreview" {
+        hits.retain(|f| matches!(text(f, "name"), "browser_debug" | "browser_preview_act"));
+    }
+    hits.truncate(limit as usize);
+    if hits.is_empty()
+        || !matches!(
+            owner.as_str(),
+            "" | "shun" | "shunproduct" | "browserpreview"
+        )
+    {
         return Ok("No matching enabled tools. Try another name or capability.".into());
     }
     let current = visible(s, id, true);

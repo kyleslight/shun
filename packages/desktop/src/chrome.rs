@@ -1,6 +1,72 @@
 use super::*;
 use std::time::Duration;
 
+pub(super) const DIVIDER_HALF: f32 = 6.;
+pub(super) const DIVIDER_LINE: u32 = 0x2a2a2a;
+
+pub(super) fn resize_handle(id: &'static str, t: f32) -> Stateful<Div> {
+    let border = theme::color(0x3d3d3d);
+    let scale = 0.88 + 0.12 * t;
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(DIVIDER_HALF * 2.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .occlude()
+        .when(t > 0., |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(5.))
+                    .w(px(1. + t))
+                    .h_full()
+                    .bg(theme::tinted(border, 0.72))
+                    .opacity(t)
+                    .shadow(vec![BoxShadow {
+                        color: Rgba {
+                            a: 0.1,
+                            ..rgb(theme::accent())
+                        }
+                        .into(),
+                        spread_radius: px(3.),
+                        offset: Default::default(),
+                        blur_radius: px(0.),
+                        inset: false,
+                    }]),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .w(px(7. * scale))
+                    .h(px(36. * scale))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme::tinted(border, 0.42))
+                    .bg(theme::tinted(
+                        if theme::light() {
+                            rgb(0xf2f2f2)
+                        } else {
+                            rgb(0x212121)
+                        },
+                        0.12,
+                    ))
+                    .shadow(vec![BoxShadow {
+                        color: rgba(0x00000024).into(),
+                        offset: point(px(0.), px(2.)),
+                        blur_radius: px(8.),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }])
+                    .opacity(t),
+            )
+        })
+        .cursor_col_resize()
+}
+
 pub(super) fn assistant_mark() -> Arc<Image> {
     let c = theme::tinted(rgb(0xffffff), 0.23);
     let [r, g, b] = [c.r, c.g, c.b].map(|v| (v * 255.).round() as u8);
@@ -37,7 +103,7 @@ pub(super) struct Interface {
     pub nav_id: String,
 }
 
-fn button_base(id: &'static str, size: f32) -> Stateful<Div> {
+fn button_base(id: impl Into<ElementId>, size: f32) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -49,7 +115,7 @@ fn button_base(id: &'static str, size: f32) -> Stateful<Div> {
         .cursor_pointer()
         .relative()
 }
-pub(super) fn button(id: &'static str, size: f32) -> Stateful<Div> {
+pub(super) fn button(id: impl Into<ElementId>, size: f32) -> Stateful<Div> {
     button_base(id, size)
         .child(motion::hover_fill(7., 0.075))
         .hover(|s| s.text_color(crate::theme::color(0xe6e6e6)))
@@ -481,7 +547,12 @@ impl Desktop {
                     self.request("review")
                 }
             }
-            "review" | "browse" | "skills" | "overview" => self.request(key),
+            #[cfg(target_os = "macos")]
+            "browser-preview" => {if !self.preview_presented && !plugin_host::has_page(&self.selected){self.request(key)}}
+            #[cfg(not(target_os = "macos"))]
+            "browser-preview" => self.request(key),
+            "review" | "browse" => self.open_workbench(cx),
+            "skills" | "overview" => self.request(key),
             "schedules" | "devices" | "pair" => self.panel_request(json!({"op":key}), cx),
             "models" => {
                 self.ui.older_models = false;
@@ -624,6 +695,16 @@ impl Desktop {
                 .when(!personal && self.ui.project["head"].is_string(), |d| {
                     d.child(self.branch_button(cx))
                 })
+                .when(!personal && self.ui.project["preview"] == true, |d| {
+                    d.child(
+                        button("preview-trigger", 30.)
+                            .when(self.ui.panel == "browser-preview", |b| {
+                                b.bg(crate::theme::color(0x292929))
+                            })
+                            .child(icon!("monitor", 16.))
+                            .on_click(cx.listener(|s, _, _, cx| s.panel("browser-preview", cx))),
+                    )
+                })
                 .when(!personal && self.ui.project["terminal"] == true, |d| {
                     d.child(
                         button("terminal-trigger", 30.)
@@ -674,7 +755,7 @@ impl Desktop {
             .flex_none()
             .bg(crate::theme::color(0x191919))
             .border_r_1()
-            .border_color(crate::theme::color(0x2a2a2a))
+            .border_color(crate::theme::color(DIVIDER_LINE))
             .px(px(12.))
             .pb(px(12.))
             .child(
@@ -898,11 +979,15 @@ impl Desktop {
                                         .text_size(px(11.))
                                         .text_color(crate::theme::color(0x777777))
                                         .group_hover("task", |d| d.opacity(0.))
-                                        .child(if task["activeRun"].is_string() {
-                                            "●".into()
-                                        } else {
-                                            age(task)
-                                        }),
+                                        .when_else(task["activeRun"].is_string() || (selected && self.running),
+                                            |d| d.child(icon!("loader-circle", 13.)
+                                                .text_color(crate::theme::color(0x999999))
+                                                .with_animation("task-spinner",
+                                                    Animation::new(std::time::Duration::from_millis(800)).repeat(),
+                                                    |svg, t| svg.with_transformation(Transformation::rotate(percentage(t)))
+                                                )),
+                                            |d| d.child(age(task)),
+                                        ),
                                 )
                                 .child(
                                     menu_button("task-menu", 24., menu, "actions", cx)
@@ -977,71 +1062,12 @@ impl Desktop {
     pub fn divider(&mut self, w: &mut Window, cx: &Context<Self>) -> impl IntoElement {
         let active = self.ui.divider_hover || self.ui.resizing.is_some();
         let t = self.ui.divider_motion.sample(active, w);
-        let border = theme::color(0x3d3d3d);
-        let scale = 0.88 + 0.12 * t;
-        div()
-            .id("sidebar-resize")
-            .absolute()
-            .left(px(self.ui.width - 6.))
-            .top_0()
-            .bottom_0()
-            .w(px(12.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .occlude()
+        resize_handle("sidebar-resize", t)
+            .left(px(self.ui.width - DIVIDER_HALF))
             .on_hover(cx.listener(|s, hover: &bool, _, cx| {
                 s.ui.divider_hover = *hover;
                 cx.notify()
             }))
-            .when(t > 0., |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(5.))
-                        .w(px(1. + t))
-                        .h_full()
-                        .bg(theme::tinted(border, 0.72))
-                        .opacity(t)
-                        .shadow(vec![BoxShadow {
-                            color: Rgba {
-                                a: 0.1,
-                                ..rgb(theme::accent())
-                            }
-                            .into(),
-                            spread_radius: px(3.),
-                            offset: Default::default(),
-                            blur_radius: px(0.),
-                            inset: false,
-                        }]),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .w(px(7. * scale))
-                        .h(px(36. * scale))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(theme::tinted(border, 0.42))
-                        .bg(theme::tinted(
-                            if theme::light() {
-                                rgb(0xf2f2f2)
-                            } else {
-                                rgb(0x212121)
-                            },
-                            0.12,
-                        ))
-                        .shadow(vec![BoxShadow {
-                            color: rgba(0x00000024).into(),
-                            offset: point(px(0.), px(2.)),
-                            blur_radius: px(8.),
-                            spread_radius: px(0.),
-                            inset: false,
-                        }])
-                        .opacity(t),
-                )
-            })
-            .cursor_col_resize()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseDownEvent, w, cx| {
@@ -1960,7 +1986,7 @@ impl Desktop {
                     list = list.child(field(chunk, "text"))
                 }
             }
-            "review" | "patch" | "browse" => {
+            "browser-preview" | "review" | "patch" | "browse" => {
                 layer = layer
                     .justify_end()
                     .pt(px(46.))

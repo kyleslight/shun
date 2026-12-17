@@ -251,9 +251,9 @@ impl Message<'_> {
                         .h(px(height))
                         .rounded(px(if compact { 13. } else { 10. }))
                         .overflow_hidden()
-                        .bg(rgb(if theme::light() {0xfafafa} else {0x0e0e0e}))
+                        .bg(rgb(if theme::light() { 0xfafafa } else { 0x0e0e0e }))
                         .border_1()
-                        .border_color(rgb(if theme::light() {0xe2e2e2} else {0x383838}))
+                        .border_color(rgb(if theme::light() { 0xe2e2e2 } else { 0x383838 }))
                         .cursor_pointer()
                         .child(
                             img(path.clone())
@@ -907,7 +907,7 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
         })
         .when(!user, |d| d.w_full());
 
-    let waiting = state.running && turn["waiting"] == "now" && raw.is_empty();
+    let waiting = state.running && turn["waiting"] == "now";
     if !waiting
         && raw.is_empty()
         && field(turn, "phase").is_empty()
@@ -929,6 +929,8 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
     if waiting {
         let phase = field(turn, "phase");
         let label = match phase.as_str() {
+            "Generating changes" => theme::tr("Generating changes", "正在生成改动").to_owned(),
+            "Preparing preview" => theme::tr("Preparing preview", "正在准备预览").to_owned(),
             "" | "Working" | "Thinking" => theme::tr("Thinking", "思考中").to_owned(),
             _ => phase.trim_end_matches('.').to_owned(),
         };
@@ -963,13 +965,30 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
         }
         body = body.child(status);
     }
+    if !state.personal()
+        && let Some(seconds) = turn["elapsedSeconds"].as_u64()
+    {
+        let elapsed = if seconds >= 60 {
+            format!("{}m {}s", seconds / 60, seconds % 60)
+        } else {
+            format!("{seconds}s")
+        };
+        body = body.child(
+            div()
+                .mt(px(8.))
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(theme::color(0x858585))
+                .child(format!("{} {elapsed}", theme::tr("Worked for", "耗时"))),
+        );
+    }
     let mut actions = div()
         .flex()
         .mt(px(6.))
         .h(px(25.))
         .opacity(0.)
         .group_hover("message", |s| s.opacity(1.));
-    if !raw.is_empty() {
+    if !raw.is_empty() && turn["live"] != true {
         actions = actions.child(
             row(("copy", index))
                 .h(px(25.))

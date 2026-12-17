@@ -9,6 +9,7 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=Screenshot.swift");
+    println!("cargo:rerun-if-changed=PreviewPage.swift");
     let out = env::var("OUT_DIR").unwrap();
     let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
         "aarch64" => "arm64",
@@ -25,6 +26,7 @@ fn main() {
                 "-emit-library",
                 "-static",
                 "Screenshot.swift",
+                "PreviewPage.swift",
                 "-o",
                 &format!("{out}/libShunCapture.a")
             ])
@@ -36,4 +38,5 @@ fn main() {
     println!("cargo:rustc-link-search=native=/usr/lib/swift");
     println!("cargo:rustc-link-lib=static=ShunCapture");
     println!("cargo:rustc-link-lib=framework=Carbon");
+    println!("cargo:rustc-link-lib=framework=WebKit");
 }

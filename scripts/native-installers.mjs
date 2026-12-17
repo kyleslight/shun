@@ -107,16 +107,20 @@ export function packCli(dir,version) {
   try{
     const pkg=JSON.parse(read('packages/shun/package.template.json'))
     pkg.version=version
-    pkg.bin.shun='bin/shun.mjs'
+    // npm creates its Windows command shim before postinstall. Its target
+    // must already be an executable with a Windows extension.
+    pkg.bin.shun='bin/shun.exe'
+    pkg.scripts={postinstall:'node bin/install.mjs'}
+    pkg.os=['darwin','linux','win32']
+    pkg.cpu=['arm64','x64']
     pkg.files=['bin','LICENSE','README.md']
     mkdirSync(join(tmp,'bin'))
-    for(const file of ['LICENSE','README.md','bin/shun.mjs'])copyFileSync('packages/shun/'+file,join(tmp,file))
-    chmodSync(join(tmp,'bin/shun.mjs'),0o755)
+    for(const file of ['LICENSE','README.md','bin/install.mjs'])copyFileSync('packages/shun/'+file,join(tmp,file))
     writeFileSync(join(tmp,'package.json'),JSON.stringify(pkg,null,2))
     for(const target of cliTargets){
       const win=target.startsWith('win32')
       const archive=join(dir,'shun-cli-'+target+(win?'.zip':'.tar.gz'))
-      const output=join(tmp,'bin',target+(win?'.exe':''))
+      const output=join(tmp,'bin',win?'shun.exe':target)
       const bytes=execFileSync('tar',['-xOf',archive,win?'shun/shun.exe':'shun/shun'],{maxBuffer:128*1024*1024})
       writeFileSync(output,bytes,{mode:0o755})
       const arch=capture('file',output)
@@ -127,6 +131,8 @@ export function packCli(dir,version) {
     run('npm','install','--prefix',prefix,'--no-audit','--no-fund','--registry=https://registry.npmjs.org',join(dir,'shunagent-shun-'+version+'.tgz'))
     const exe=join(prefix,'node_modules/.bin/shun')
     if(capture(exe,'--version')!=='Shun '+version)throw Error('npm version mismatch')
+    const versionOutput=execFileSync(exe,['--version'],{env:{...process.env,PATH:''},encoding:'utf8'})
+    if(versionOutput.trim()!=='Shun '+version)throw Error('The installed CLI requires an external launcher')
     run(exe,'--help')
     run(process.execPath,'scripts/cli-standalone-smoke.mjs','--installed',exe)
   } finally {rmSync(tmp,{recursive:true,force:true})}

@@ -8,6 +8,24 @@ use std::os::unix::{
 use transport::{Client, Server, dial};
 mod encoding;
 mod provider;
+mod preview;
+mod preview_host;
+mod plugin_package;
+mod publisher;
+mod sites;
+#[path = "../../ipc/plugins.rs"]
+mod plugins;
+fn resources() -> Result<PathBuf> {
+    let exe = env::current_exe()?.canonicalize()?;
+    let bin = exe.parent().context("Missing executable")?;
+    for path in [bin.join("../Resources"), bin.join("Resources")] {
+        if path.is_dir() { return Ok(path); }
+    }
+    #[cfg(debug_assertions)]
+    return Ok(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources"));
+    #[cfg(not(debug_assertions))]
+    bail!("No bundled resources")
+}
 mod recall;
 mod research;
 use anyhow::{Context, Result, bail, ensure};
@@ -106,6 +124,20 @@ async fn dispatch(db: Shared, method: &str, mut input: V) -> Result<V> {
             json!({"protocol":2,"pid":std::process::id(),"version":env!("SHUN_BUNDLE_VERSION"),"engine":"rust"}),
         ),
         "task.send" | "task.input" => session::submit(db, &id, input, method == "task.input").await,
+        m if m.starts_with("publisher.")=>publisher::request(m,&input).await,
+        "preview.open" => {
+            ensure!(preview::enabled(), "Browser Preview unavailable");
+            let task = db.lock().unwrap().meta(&id)?;
+            let cwd = tools::working(&task);
+            let args = json!({"url":"index.html","include":["dom","console","network","performance"],"screenshot":true});
+            let mut snapshot = preview::execute(&db,&id,&cwd,"browser_debug",&args).await?;
+            if let Some(path) = snapshot["screenshot"].as_str() {
+                let bytes = fs::read(path)?;
+                let _ = fs::remove_file(path);
+                snapshot["screenshot"] = json!(B64.encode(bytes));
+            }
+            Ok(snapshot)
+        }
         "task.stop" => {
             session::stop(&db, &id).await?;
             Ok(json!(true))
@@ -219,6 +251,7 @@ async fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.first().map(String::as_str) {
         Some("--serve") => serve().await,
+        Some("plugin") => plugin_package::cli(&args[1..]).await,
         Some("service") => {
             let method = match args.get(1).map(String::as_str) {
                 Some("stop") => "service.stop",

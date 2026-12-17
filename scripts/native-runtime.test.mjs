@@ -46,7 +46,13 @@ test('Native CLI and service share an isolated durable task journal', {timeout:p
     res.writeHead(200,{'content-type':'text/event-stream'})
     const push=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({choices:[{delta,finish_reason}]})+'\n\n')
     if(last==='slow'||last==='hold') await sleep(450)
-    if(last==='large evidence'||last==='read omitted'){
+    if(last==='preview page'){
+      const args={url:'index.html',screenshot:true}
+      push({tool_calls:[{index:0,id:'inspect',function:{name:'browser_debug',arguments:JSON.stringify(args)}}]},'tool_calls')
+    }else if(messages.at(-2)?.tool_call_id==='inspect'){
+      const args={action:{type:'press',key:'w'},steps:[{type:'press',key:'a'},{type:'wait',wait_ms:50},{type:'press',key:'w'}],screenshot:true}
+      push({tool_calls:[{index:0,id:'press',function:{name:'browser_preview_act',arguments:JSON.stringify(args)}}]},'tool_calls')
+    }else if(last==='large evidence'||last==='read omitted'){
       const read=last==='large evidence'
       const args=read?{path:join(root,'evidence.txt')}:{toolCallId:'large',offset:8400}
       push({tool_calls:[{index:0,id:read?'large':'page',function:{name:read?'read':'history_read_result',arguments:JSON.stringify(args)}}]},'tool_calls')
@@ -84,7 +90,7 @@ test('Native CLI and service share an isolated durable task journal', {timeout:p
   const events=async()=> (await rpc('task.events',target)).events
   const log=await events()
   assert.equal(JSON.stringify(log).includes('reasoning_content'),false)
-  assert.deepEqual(log.map(e=>e.payload.event?.type).filter(Boolean),['reasoning','tool','tool','delta','delta','done'])
+  assert.deepEqual(log.map(e=>e.payload.event?.type).filter(Boolean),['reasoning','preparing_tool','tool','tool','delta','delta','done'])
   await cli('service','stop');await sleep(100)
   await cli('service','stop')
   await writeFile(join(root,'AGENTS.md'),'updated-project-instructions')
@@ -160,4 +166,27 @@ test('Native CLI and service share an isolated durable task journal', {timeout:p
   assert.doesNotMatch(excerpt,/原始证据/)
   assert.ok(JSON.parse(requests.at(-1).at(-1).content).text.startsWith('原始证据'))
   assert.equal(await readFile(join(root,'sample.txt'),'utf8'),'from disk')
+  await run('--no-workspace','first standalone')
+  const firstPrompt=requests.at(-1)[0].content
+  await run('--no-workspace','second standalone')
+  const nextPrompt=requests.at(-1)[0].content
+  const marker='\nCurrent working directory: '
+  assert.ok(firstPrompt.includes(marker))
+  assert.match(firstPrompt,/confirmed empty/)
+  assert.notEqual(firstPrompt,nextPrompt)
+  assert.equal(firstPrompt.split(marker)[0],nextPrompt.split(marker)[0])
+  if(process.env.SHUN_TEST_BROWSER){
+    await writeFile(join(root,'index.html'),'<title>Ready</title><script>onkeydown=e=>document.title=e.code</script>')
+    await run('preview page')
+    for(const [i,title] of [[-2,'Ready'],[-1,'KeyW']]){
+      const exchange=requests.at(i)
+      const result=JSON.parse(exchange.at(-2).content)
+      assert.equal(result.title,title)
+      if(i===-1) assert.deepEqual(result.beforeSteps.map(s=>s.title),['KeyW','KeyA','KeyA'])
+      const images=exchange.flatMap(m=>Array.isArray(m.content)?m.content.filter(c=>c.type==='image_url'):[])
+      assert.equal(images.length,1)
+      assert.ok(exchange.at(-1).content.includes(images[0]))
+      assert.match(images[0].image_url.url,/^data:image\/png;base64,/)
+    }
+  }
 })

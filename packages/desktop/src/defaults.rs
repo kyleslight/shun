@@ -239,7 +239,7 @@ impl Desktop {
             .child(self.preference(
                 "reasoningEffort",
                 "Reasoning effort",
-                &[("low", "Low"), ("medium", "Medium"), ("high", "High")],
+                &[("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")],
                 cx,
             ))
             .child(self.preference(

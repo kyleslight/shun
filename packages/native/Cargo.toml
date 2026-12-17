@@ -4,9 +4,11 @@ version="0.1.207"
 edition="2024"
 publish=false
 [dependencies]
-futures-util = { version="0.3",default-features=false,features=["std"] }
+futures-util = { version="0.3",default-features=false,features=["std","sink"] }
 anyhow="1"
 ring="0.17"
+tokio-tungstenite="0.28"
+tempfile="3"
 serde_json="1"
 uuid={version="1",features=["v4"]}
 base64="0.22"
@@ -14,9 +16,22 @@ libc="0.2"
 jiff="0.2"
 crossterm="0.29"
 unicode-width="0.2"
-reqwest={version="0.12",default-features=false,features=["json","rustls-tls-native-roots","stream"]}
+unicode-segmentation="1.13"
+pulldown-cmark={version="0.13",default-features=false}
+image={version="0.25",default-features=false,features=["png","jpeg","gif","webp"]}
+reqwest={version="0.12",default-features=false,features=["json","rustls-tls-native-roots","stream","multipart"]}
 tokio={version="1",features=["rt-multi-thread","macros","net","sync","time","io-util","process","fs"]}
 scraper = { version = "0.24", default-features = false }
 roxmltree = "0.21"
+hyper={version="1",features=["server","http1"]}
+hyper-util={version="0.1",features=["tokio"]}
+http-body-util="0.1"
+mime_guess="2"
+percent-encoding="2"
+zip={version="4",default-features=false,features=["deflate"]}
+wasmi={version="0.40",default-features=false,features=["std"]}
+semver="1"
 [profile.release]
 strip=true
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework="3"

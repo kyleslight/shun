@@ -10,7 +10,14 @@ shun --version
 shun
 ~~~
 
-Open a directory with `shun ./project` or resume a conversation with `shun -r TASK_ID`. Inside Shun, type /help for commands. Use /attach followed by a file path to include an image or document. Ctrl+C stops the active turn and Ctrl+D detaches the terminal.
+Open a directory with `shun ./project`. Use `shun -r` to browse conversations, `shun -c` to continue the latest one in the same workspace, or `shun --session TASK_ID` to reconnect directly.
+
+Type `/` for suggestions or `/help` to search commands. Use `/attach` with a file path, `/paste` for a clipboard image, and `/images` to preview or remove attachments.
+
+- Enter sends a message. Alt+Enter starts a new line.
+- Ctrl+O toggles tool details. Scroll with the mouse or Page Up and Page Down.
+- Ctrl+C stops the active turn or returns to a new conversation. Press twice on the welcome screen to exit.
+- Ctrl+D detaches when the editor is empty. Active tasks keep running.
 
 ## Model connection
 

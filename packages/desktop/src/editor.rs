@@ -109,6 +109,7 @@ impl Layout {
 }
 type Edit = (SharedString, Range<usize>);
 pub struct TextInput {
+    pub font_size: f32,
     rename: bool,
     multiline: bool,
     downstream: bool,
@@ -1074,7 +1075,7 @@ impl Render for TextInput {
             .overflow_hidden()
             .w_full()
             .line_height(px(21.))
-            .text_size(px(14.))
+            .text_size(px(self.font_size))
             .child(div().w_full().child(TextElement { input: cx.entity() }))
     }
 }
@@ -1130,6 +1131,7 @@ pub fn bind(cx: &mut App) {
 }
 pub fn editor(cx: &mut App, placeholder: &str, multiline: bool) -> Entity<TextInput> {
     cx.new(|cx| TextInput {
+        font_size:14.,
         rename: false,
         multiline,
         downstream: false,

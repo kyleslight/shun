@@ -58,7 +58,8 @@
     "cli": "pnpm build:cli && packages/shun/bin/shun",
     "test:host": "cargo test --locked --manifest-path packages/native/Cargo.toml && pnpm build:cli && node --test scripts/native-runtime.test.mjs",
     "package:cli": "pnpm build:cli && node scripts/package-cli.mjs",
-    "smoke:host-interface": "pnpm test:host && node --experimental-strip-types --test scripts/desktop-bridge.test.mjs scripts/desktop-terminal.test.mjs"
+    "smoke:tui": "node --experimental-strip-types scripts/native-tui-smoke.mjs",
+    "smoke:host-interface": "pnpm test:host && pnpm smoke:tui && node --experimental-strip-types --test scripts/desktop-bridge.test.mjs scripts/desktop-terminal.test.mjs"
   },
   "dependencies": {
     "@napi-rs/canvas": "1.0.6",

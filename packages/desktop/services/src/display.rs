@@ -7,9 +7,10 @@ pub fn sidebar(tasks: &V, rev: u64) -> V {
     for t in rows(tasks) {
         let p = text(t, "workspace");
         let mut v = json!({"id":t["id"],"title":t["title"],"model":t["model"],"workspace":p,"activeRun":t["activeRun"],"sequence":t["sequence"],"updatedAt":t["updatedAt"],"purpose":t["purpose"],"archivedAt":t["archivedAt"],"pageSize":if p.is_empty(){50}else{5}});
+        v["viewRevision"] = json!(rev);
         if !p.is_empty() {
-            v["viewRevision"] = json!(rev);
-            v["workspaceViews"] = capabilities.clone()
+            v["workspaceViews"] = capabilities.clone();
+            v["workspaceViews"]["preview"] = json!(false)
         }
         if t["purpose"].is_string() {
             hidden.push(v);
@@ -363,6 +364,10 @@ pub(crate) fn details(a: &V) -> (&str, &str, &str, String) {
     let i = arguments(a);
     let name = text(a, "name");
     let (category, en, zh) = match name {
+        "background_start" => ("command", "Start process", "启动进程"),
+        "background_output" | "background_read" => ("inspection", "Process output", "进程输出"),
+        "background_stop" => ("command", "Stop process", "停止进程"),
+        "browser_debug" | "browser_preview_act" => ("preview", "Browser Preview", "浏览器预览"),
         "plugin_tool_search" => ("inspection", "Found tools", "查找工具"),
         "memory_search" => ("inspection", "Searched memory", "检索记忆"),
         "memory_update" => ("change", "Updated memory", "更新记忆"),
@@ -486,7 +491,7 @@ pub fn message(t: &V, id: &str, active: &V) -> V {
     let update = &t["backgroundUpdate"];
     let content = update["text"].as_str().unwrap_or(text(t, "content"));
     let mut blocks = vec![];
-    let live = active.is_string() && t["id"] == *active;
+    let live = active.is_string() && t["id"] == *active && t["completedAt"].is_null();
     let mut prose = false;
     let mut running = false;
     if update["taskId"].is_null() {
@@ -541,42 +546,50 @@ pub fn message(t: &V, id: &str, active: &V) -> V {
                 if let Some(items) = last["attachments"].as_array_mut() {
                     items.extend(rows(&files).cloned());
                 }
-                let (title, zh) = if category == "inspection" {
-                    if a["state"] == "running" {
+                let failed = rows(&last["tools"])
+                    .filter(|t| t["state"] == "error")
+                    .count();
+                let (title, zh) =
+                    if failed > 0 && !rows(&last["tools"]).any(|t| t["state"] == "running") {
                         (
-                            format!("Reading/searching {} actions", count + 1),
-                            format!("正在读取或搜索 {} 项", count + 1),
+                            format!("{} actions · {failed} failed", count + 1),
+                            format!("{} 项操作，{failed} 项失败", count + 1),
                         )
+                    } else if category == "inspection" {
+                        if a["state"] == "running" {
+                            (
+                                format!("Reading/searching {} actions", count + 1),
+                                format!("正在读取或搜索 {} 项", count + 1),
+                            )
+                        } else {
+                            (
+                                format!("Completed {} read/search actions", count + 1),
+                                format!("已完成 {} 项读取或搜索", count + 1),
+                            )
+                        }
+                    } else if category == "research" {
+                        let active = rows(&last["tools"])
+                            .filter(|a| a["state"] == "running")
+                            .count();
+                        let n = count + 1;
+                        if active > 0 {
+                            (
+                                format!("Researching · {} in progress", active),
+                                format!("正在检索 · {} 项进行中", active),
+                            )
+                        } else {
+                            (
+                                format!("{} web actions", n),
+                                format!("{} 项网页检索与阅读", n),
+                            )
+                        }
+                    } else if category == "command"
+                        && rows(&last["tools"]).any(|t| t["state"] == "running")
+                    {
+                        ("Running commands".into(), "正在运行命令".into())
                     } else {
-                        (
-                            format!("Completed {} read/search actions", count + 1),
-                            format!("已完成 {} 项读取或搜索", count + 1),
-                        )
-                    }
-                } else if category == "research" {
-                    let active = rows(&last["tools"])
-                        .filter(|a| a["state"] == "running")
-                        .count();
-                    let n = count + 1;
-                    if active > 0 {
-                        (
-                            format!("Researching · {} in progress", active),
-                            format!("正在检索 · {} 项进行中", active),
-                        )
-                    } else {
-                        (
-                            format!("{} web actions", n),
-                            format!("{} 项网页检索与阅读", n),
-                        )
-                    }
-                } else if category == "command"
-                    && a["state"] == "error"
-                    && rows(&last["tools"]).any(|t| t["state"] == "done")
-                {
-                    ("Command completed".into(), "命令已完成".into())
-                } else {
-                    (en.to_string(), zh.to_string())
-                };
+                        (en.to_string(), zh.to_string())
+                    };
                 last["title"] = json!(title);
                 last["titleZh"] = json!(zh);
                 let latest = if category == "inspection" {
@@ -605,7 +618,25 @@ pub fn message(t: &V, id: &str, active: &V) -> V {
         .map(|e| text(e, "text"))
         .filter(|tail| !tail.is_empty() && content.ends_with(tail))
         .map(|tail| content.len() - tail.len());
-    json!({"tail":tail,"id":t["id"],"role":t["role"],"startedAt":t["startedAt"],"content":content,"updateTask":update["taskId"],"blocks":blocks,"attachments":attachments(&t["attachments"],id),"waiting":if live&&!running&&content.is_empty(){json!("now")}else{V::Null},"phase":if live{t["phase"].clone()}else if t["error"]==true{json!("Request failed")}else{json!("")}})
+    let waiting = live
+        && !running
+        && (t["waitingForModel"] == true
+            || content.is_empty()
+            || rows(&t["timeline"])
+                .next_back()
+                .is_some_and(|e| e["type"] == "tool"));
+    let elapsed = match (t["startedAt"].as_u64(), t["completedAt"].as_u64()) {
+        (Some(start), Some(end))
+            if t["id"] != *active
+                && start > 0
+                && t["role"] == "assistant"
+                && t["error"] != true =>
+        {
+            Some(end.saturating_sub(start) / 1000)
+        }
+        _ => None,
+    };
+    json!({"elapsedSeconds":elapsed,"live":live,"tail":tail,"id":t["id"],"role":t["role"],"startedAt":t["startedAt"],"content":content,"updateTask":update["taskId"],"blocks":blocks,"attachments":attachments(&t["attachments"],id),"waiting":if waiting{json!("now")}else{V::Null},"phase":if live{t["phase"].clone()}else if t["error"]==true{json!("Request failed")}else{json!("")}})
 }
 
 #[test]
@@ -689,7 +720,8 @@ fn search_and_read_show_each_target_and_unfinished_calls() {
 
 #[test]
 fn live_batches_render_the_entire_received_tail_after_tools() {
-    for tail in ["好", "好👩‍💻整批显示", "好👩‍💻整批显示，下一批也一样"] {
+    for tail in ["好", "好👩‍💻整批显示", "好👩‍💻整批显示，下一批也一样"]
+    {
         let turn = json!({"id":"a","role":"assistant","content":format!("先{tail}"),
             "timeline":[{"type":"text","text":"先"},
             {"type":"tool","tool":{"id":"t","state":"done","name":"web_search"}},
@@ -698,4 +730,48 @@ fn live_batches_render_the_entire_received_tail_after_tools() {
         assert_eq!(view["blocks"][1]["kind"], "activity");
         assert_eq!(view["blocks"][2]["spans"][0]["text"], tail);
     }
+}
+
+#[test]
+fn progress_resumes_after_tools_until_the_run_finishes() {
+    let active = json!("run");
+    let mut turn = json!({"id":"run","role":"assistant","startedAt":100,"content":"Checking",
+        "timeline":[{"type":"text","text":"Checking"},{"type":"tool","tool":{"id":"t","name":"ls","state":"running"}}]});
+    let render = |t: &V| message(t, "task", &active);
+    assert_eq!(render(&turn)["live"], true);
+    assert!(render(&turn)["waiting"].is_null());
+    turn["timeline"][1]["tool"]["state"] = json!("done");
+    assert_eq!(render(&turn)["waiting"], "now");
+    assert_eq!(message(&turn, "task", &json!("other"))["live"], false);
+    turn["timeline"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"text","text":"Done"}));
+    turn["content"] = json!("CheckingDone");
+    assert!(render(&turn)["waiting"].is_null());
+    turn["completedAt"] = json!(200);
+    assert_eq!(render(&turn)["live"], false);
+}
+
+#[test]
+fn grouped_commands_preserve_failures_in_any_order() {
+    for states in [["done", "error"], ["error", "done"]] {
+        let t = json!({"role":"assistant","id":"a","tools":[
+            {"id":"a","name":"bash","state":states[0],"input":{"command":"date"}},
+            {"id":"b","name":"bash","state":states[1],"input":{"command":"pwd"}}
+        ]});
+        let group = &message(&t, "id", &V::Null)["blocks"][0];
+        assert_eq!(group["title"], "2 actions · 1 failed");
+        assert_eq!(group["titleZh"], "2 项操作，1 项失败");
+    }
+}
+
+#[test]
+fn completed_task_duration_uses_recorded_times() {
+    let mut turn =
+        json!({"id":"run","role":"assistant","content":"ok","startedAt":100,"completedAt":283999});
+    assert_eq!(message(&turn, "task", &V::Null)["elapsedSeconds"], 283);
+    assert!(message(&turn, "task", &json!("run"))["elapsedSeconds"].is_null());
+    turn["error"] = json!(true);
+    assert!(message(&turn, "task", &V::Null)["elapsedSeconds"].is_null());
 }

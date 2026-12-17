@@ -19,6 +19,26 @@ pub fn skills(config: &V) -> Vec<V> {
             rows.push(json!({"id":name,"name":name,"path":path,"origin":"local","description":description,"enabled":enabled}))
         }
     }
+    for (manifest, dir) in plugins::packages().unwrap_or_default() {
+        if manifest["installed"] != true { continue; }
+        let owner = text(&manifest, "id");
+        for contribution in manifest["contributes"]["skills"].as_array().into_iter().flatten() {
+            let Ok(folder) = plugins::inside(&dir, text(contribution,"path")) else { continue };
+            for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !safe(&name) { continue; }
+                let Ok(path) = plugins::inside(&folder, &format!("{name}/SKILL.md")) else { continue };
+                let Ok(body) = fs::read_to_string(&path) else { continue };
+                let id = format!("{owner}:{name}");
+                let description = body.lines().find_map(|l| l.strip_prefix("description:")).unwrap_or("").trim();
+                let enabled = manifest["enabled"] == true && manifest["skillSettings"][&id] != false
+                    && manifest["skillSettings"][&name] != false
+                    && !config["skills"].as_array().into_iter().flatten().any(|s| s["id"]==id && s["enabled"]==false);
+                rows.push(json!({"id":id,"name":name,"path":path,"origin":"plugin","pluginId":owner,"description":description,"enabled":enabled}));
+            }
+        }
+    }
+    rows.sort_by(|a,b| text(a,"id").cmp(text(b,"id")));
     rows
 }
 fn public(c: &V) -> V {
@@ -54,10 +74,10 @@ pub async fn probe(db: Shared, method: &str, i: V) -> Result<V> {
     let start = now();
     let client = provider::client()?;
     if method == "provider.test" {
-        let ok=provider::auth(client.post(provider::endpoint(&p,"chat/completions")?),&p).json(&json!({"model":i["model"],"messages":[{"role":"user","content":"Hello"}],"max_tokens":1})).send().await?.status().is_success();
+        let ok=provider::auth(client.post(provider::endpoint(&p,"chat/completions")?).timeout(Duration::from_secs(600)),&p).json(&json!({"model":i["model"],"messages":[{"role":"user","content":"Hello"}],"max_tokens":1})).send().await?.status().is_success();
         return Ok(json!({"ok":ok,"latencyMs":now()-start}));
     }
-    let v: V = provider::auth(client.get(provider::endpoint(&p, "models")?), &p)
+    let v: V = provider::auth(client.get(provider::endpoint(&p, "models")?).timeout(Duration::from_secs(600)), &p)
         .send()
         .await?
         .error_for_status()?
@@ -166,6 +186,12 @@ pub fn request(s: &mut State, m: &str, i: &mut V) -> Result<V> {
             provider::endpoint(i, "models")?;
             let ps = c["providers"].as_array_mut().context("No providers")?;
             if let Some(p) = ps.iter_mut().find(|p| p["id"] == i["id"]) {
+                if let Some(limit) = i["contextWindow"]
+                    .as_u64()
+                    .filter(|v| (1024..=10_000_000).contains(v))
+                {
+                    p["contextWindow"] = json!(limit)
+                }
                 for k in ["name", "endpoint", "apiKey", "api"] {
                     if i[k].is_string() {
                         p[k] = i[k].clone()

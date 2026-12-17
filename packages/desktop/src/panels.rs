@@ -4,6 +4,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
 pub struct PanelState {
+    pub device: f64,
+    pub navigation: String,
+    pub url: String,
+    pub address: Option<Entity<TextInput>>,
+    pub full: bool,
+    pub debug: bool,
+    pub browser_frame: Option<Arc<Image>>,
     pub(super) draft: Value,
     fields: HashMap<&'static str, Entity<TextInput>>,
     query: Option<Entity<TextInput>>,

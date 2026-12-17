@@ -4,9 +4,10 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-fn roots() -> Result<[PathBuf; 2]> {
-    Ok([resources()?.join("plugins"), data().join("plugins")])
-}
+#[path = "../../../ipc/plugins.rs"]
+mod catalog;
+pub(crate) use catalog::inside;
+use catalog::*;
 pub fn watcher(rev: Arc<AtomicU64>) -> Result<notify::RecommendedWatcher> {
     let mut w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
         if !ev.is_ok_and(|e| e.kind.is_access()) {
@@ -26,99 +27,31 @@ pub struct Plugins {
     rev: Arc<AtomicU64>,
     watch: Option<notify::RecommendedWatcher>,
 }
-fn document(path: &Path) -> Result<V> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
-}
-fn packages() -> Result<Vec<(V, PathBuf)>> {
-    let state = data().join("state.json");
-    let settings = if state.exists() {
-        // Read only when the saved preferences change. Manifests remain live.
-        static PREFS: std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, u64, V)>> = std::sync::Mutex::new(None);
-        let meta = fs::metadata(&state)?;
-        let modified = meta.modified()?;
-        let mut cache = PREFS.lock().unwrap();
-        if let Some((path, at, size, value)) = &*cache
-            && path == &state && *at == modified && *size == meta.len() {
-            value.clone()
-        } else {
-            let value = document(&state)?["settings"]["plugins"].take();
-            *cache = Some((state, modified, meta.len(), value.clone()));
-            value
-        }
-    } else {
-        V::Null
-    };
-    let mut entries = vec![];
-    for (index, dir) in roots()?.into_iter().enumerate() {
-        if !dir.exists() {
-            continue;
-        }
-        for item in fs::read_dir(dir)?.flatten() {
-            if !item.file_type()?.is_dir() {
-                continue;
-            }
-            let Ok(mut m) = document(&item.path().join("manifest.json")) else {
-                continue;
-            };
-            let id = text(&m, "id");
-            if !safe(id)
-                || id != item.file_name().to_string_lossy()
-                || entries.iter().any(|(v, _): &(V, PathBuf)| v["id"] == id)
-            {
-                continue;
-            }
-            let required = index == 0 && m["distribution"] == "required";
-            let cfg = rows(&settings).find(|v| v["id"] == id);
-            let granted = required
-                || cfg.is_some_and(|v| {
-                    rows(&m["permissions"]).all(|p| rows(&v["permissions"]).any(|s| s == &p["id"]))
-                });
-            m["installed"] = json!(required || cfg.is_some());
-            m["enabled"] = json!(granted && cfg.is_none_or(|v| v["enabled"] != false));
-            entries.push((m, item.path()));
-        }
-    }
-    Ok(entries)
-}
-fn permits(items: &[(V, PathBuf)], id: &str, view: &str, permission: &str) -> bool {
-    items.iter().any(|(m, dir)| {
-        m["id"] == id
-            && m["enabled"] == true
-            && rows(&m["permissions"]).any(|p| p["id"] == permission)
-            && rows(&m["contributes"]["views"]).any(|v| {
-                v["id"] == view && inside(dir, text(v, "entry")).is_ok_and(|p| p.is_file())
-            })
-    })
-}
 pub fn capabilities() -> Result<V> {
-        let items = packages()?;
-        let files = permits(
-            &items,
-            "file-manager",
-            "file-manager.browser",
-            "workspace.read",
-        ) && permits(
-            &items,
-            "file-manager",
-            "file-manager.browser",
-            "workspace.reveal",
-        );
-        let review = permits(
-            &items,
-            "git-workbench",
-            "git-workbench.history",
-            "workspace.git.read",
-        );
-        Ok(json!({"files":files,"review":review,"terminal":permits(&items,"terminal","terminal.main","workspace.process")}))
+    let items = packages()?;
+    let files = permits(
+        &items,
+        "file-manager",
+        "file-manager.browser",
+        "workspace.read",
+    ) && permits(
+        &items,
+        "file-manager",
+        "file-manager.browser",
+        "workspace.reveal",
+    );
+    let review = permits(
+        &items,
+        "git-workbench",
+        "git-workbench.history",
+        "workspace.git.read",
+    );
+    Ok(
+        json!({"preview":preview(&items),"files":files,"review":review,"terminal":permits(&items,"terminal","terminal.main","workspace.process")}),
+    )
 }
 pub fn terminal_allowed() -> bool {
     packages().is_ok_and(|v| permits(&v, "terminal", "terminal.main", "workspace.process"))
-}
-fn inside(root: &Path, path: &str) -> Result<PathBuf> {
-    let root = root.canonicalize()?;
-    let p = root.join(path).canonicalize()?;
-    ensure!(p.starts_with(&root), "Outside workspace");
-    Ok(p)
 }
 impl Plugins {
     pub fn revision(&mut self) -> u64 {
@@ -155,12 +88,28 @@ impl Plugins {
         Ok(json!({"revision":revision,"entries":entries}))
     }
     pub async fn workspace(&mut self, task: &V, op: &str, t: &V) -> Result<V> {
-        let root = text(task, "workspace");
-        if root.is_empty() {
-            return Ok(json!({}));
-        }
-        let root = Path::new(root).canonicalize()?;
+        let path = text(task, "workspace");
         let mut info = capabilities()?;
+        let standalone = path.is_empty();
+        let root = if standalone {
+            let id = text(task, "id");
+            ensure!(safe(id), "Invalid task");
+            root().join("standalone").join(id)
+        } else {
+            PathBuf::from(path)
+        };
+        info["previewEnabled"] = info["preview"].clone();
+        info["preview"] = json!(
+            info["preview"] == true && inside(&root, "index.html").is_ok_and(|p| p.is_file())
+        );
+        if standalone {
+            ensure!(op == "workspace", "Select a project first");
+            // A task's private output directory is only a preview source.
+            return Ok(
+                json!({"preview":info["preview"],"previewEnabled":info["previewEnabled"],"terminal":false,"review":false,"files":false}),
+            );
+        }
+        let root = root.canonicalize()?;
         let files = info["files"] == true;
         let review = info["review"] == true;
         let path = t.as_str().unwrap_or_default();
@@ -269,15 +218,15 @@ impl Plugins {
         Ok(info)
     }
 }
-fn baseline(root: &Path, task: &V, op: &str, path: &str, mut info: V) -> Result<V> {
-    if op == "workspace" {
-        return Ok(info);
-    }
+pub(crate) fn baseline(root: &Path, task: &V, op: &str, path: &str, mut info: V) -> Result<V> {
     let id = text(task, "id");
     ensure!(safe(id), "Invalid task");
     let p = data()
         .join("workspace-baselines")
         .join(format!("{id}.json"));
+    if op == "workspace" && p.exists() {
+        return Ok(info);
+    }
     let mut files = serde_json::Map::new();
     let mut dirs = vec![root.to_owned()];
     let mut budget = 64_000_000u64;
@@ -388,4 +337,29 @@ pub async fn project(q: &V) -> Result<V> {
         call(&format!("task.{}", &op[8..]), json!({"taskId":t["id"]})).await?;
     }
     Ok(json!(ids))
+}
+
+pub(crate) fn can_use(view: &str, method: &str) -> Result<()> {
+    let items = packages()?;
+    let allowed = match view {
+        "browse" => permits(
+            &items,
+            "file-manager",
+            "file-manager.browser",
+            "workspace.read",
+        ),
+        "review" => permits(
+            &items,
+            "git-workbench",
+            "git-workbench.history",
+            if method == "git.execute" {
+                "workspace.git.write"
+            } else {
+                "workspace.git.read"
+            },
+        ),
+        _ => false,
+    };
+    ensure!(allowed, "Plugin unavailable");
+    Ok(())
 }

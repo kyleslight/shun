@@ -1,6 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod editor;
 mod host;
+#[cfg(target_os = "macos")]
+mod plugin_host;
 mod theme;
 use editor::{TextInput, editor};
 use gpui::{prelude::*, *};
@@ -44,19 +46,20 @@ mod preview;
 mod slash;
 mod terminal;
 mod transcript;
-#[cfg(feature = "visual-check")]
-mod visual;
-mod workspace;
 #[cfg(target_os = "macos")]
 mod update;
 #[cfg(not(target_os = "macos"))]
 #[path = "portable_update.rs"]
 mod update;
+#[cfg(feature = "visual-check")]
+mod visual;
+mod workspace;
+mod workbench;
 struct Desktop {
     updater: update::Updater,
     palette: slash::Palette,
     preview: Option<preview::Preview>,
-    #[cfg(feature="visual-check")]
+    #[cfg(feature = "visual-check")]
     dock_height: Pixels,
     ui: chrome::Interface,
     terminal: Option<terminal::Panel>,
@@ -80,6 +83,9 @@ struct Desktop {
     drafts: HashMap<String, Entity<TextInput>>,
     pending: HashSet<String>,
     running: bool,
+    workbench: workbench::Workbench,
+    progress_clock: Option<Task<()>>,
+    preview_presented: bool,
     project_filter: Entity<TextInput>,
     search: Entity<TextInput>,
     edit: Entity<TextInput>,
@@ -99,9 +105,16 @@ fn field(v: &Value, key: &str) -> String {
 }
 impl Desktop {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_os = "macos")]
+        Self::listen_for_preview(cx);
         let (tx, rx) = host::connect();
-        let edit=editor(cx,"",true);
-        cx.observe(&edit, |s,_,cx| {if s.ui.panel=="rename" {cx.notify()}}).detach();
+        let edit = editor(cx, "", true);
+        cx.observe(&edit, |s, _, cx| {
+            if s.ui.panel == "rename" {
+                cx.notify()
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| {
             while let Ok((req, res)) = rx.recv().await {
                 if this
@@ -129,7 +142,7 @@ impl Desktop {
             panels: Default::default(),
             palette: Default::default(),
             preview: None,
-            #[cfg(feature="visual-check")]
+            #[cfg(feature = "visual-check")]
             dock_height: px(149.),
             ui: chrome::Interface {
                 width: motion::restored_width(window),
@@ -152,6 +165,9 @@ impl Desktop {
             drafts: HashMap::new(),
             pending: HashSet::new(),
             running: false,
+            workbench: Default::default(),
+            progress_clock: None,
+            preview_presented: false,
             search,
             project_filter,
             edit,
@@ -162,8 +178,11 @@ impl Desktop {
             model: String::new(),
             error: HashSet::new(),
             logo: {
-                let mut mark = image::load_from_memory(include_bytes!("../../../resources/app-icon.png"))
-                    .unwrap().thumbnail(128, 128).to_rgba8();
+                let mut mark =
+                    image::load_from_memory(include_bytes!("../../../resources/app-icon.png"))
+                        .unwrap()
+                        .thumbnail(128, 128)
+                        .to_rgba8();
                 for pixel in mark.pixels_mut() {
                     pixel.0.swap(0, 2);
                 }
@@ -204,6 +223,7 @@ impl Desktop {
         self.expanded.clear();
         self.open_tools.clear();
         self.selected = id;
+        self.preview_presented = false;
         if let Some(task) = self.current() {
             let path = field(task, "workspace");
             let views = task["workspaceViews"].clone();
@@ -233,6 +253,7 @@ impl Desktop {
         self.arrivals.clear();
         self.sequence = None;
         self.running = false;
+        self.progress_clock = None;
         self.scroll = ListState::new(0, ListAlignment::Top, px(250.));
         let draft = self.drafts.entry(self.selected.clone()).or_insert_with(|| {
             let draft = editor(cx, "Ask Shun anything…", true);
@@ -493,16 +514,24 @@ impl Desktop {
                 self.prefs.catalog = result;
             }
             "discover" => {
-                if result.is_array() { self.request("model"); }
+                if result.is_array() {
+                    self.request("model");
+                }
                 if req["providerId"] == self.prefs.connection
                     || (self.prefs.connection.is_empty()
                         && req["providerId"] == self.ui.config["providerId"])
                 {
                     self.prefs.fetching = false;
                     self.prefs.discovery_error = if result["failure"] == "signin" {
-                        Some(theme::tr("Sign in again to refresh models.", "请重新登录后再刷新模型。"))
+                        Some(theme::tr(
+                            "Sign in again to refresh models.",
+                            "请重新登录后再刷新模型。",
+                        ))
                     } else if !result.is_array() {
-                        Some(theme::tr("Couldn’t refresh models. The previous list is still available.", "刷新失败，已保留上次的模型列表。"))
+                        Some(theme::tr(
+                            "Couldn’t refresh models. The previous list is still available.",
+                            "刷新失败，已保留上次的模型列表。",
+                        ))
                     } else {
                         self.prefs.discovered = result;
                         None
@@ -544,14 +573,39 @@ impl Desktop {
             "workspace" | "review" if id == self.selected => {
                 let failed = !result.is_object();
                 if !failed {
+                    #[cfg(target_os = "macos")]
+                    if result["previewEnabled"] == true && plugin_host::has_page(&id) {
+                        result["preview"] = json!(true);
+                    }
                     self.ui.project = result;
+                    if (self.ui.panel == "review" && self.ui.project["review"] != true)
+                        || (self.ui.panel == "browse" && self.ui.project["files"] != true)
+                        || (self.ui.panel == "browser-preview"
+                            && self.ui.project["preview"] != true)
+                    {
+                        self.ui.panel = "";
+                    }
                 }
                 if op == "review" && self.ui.panel == "review" {
                     self.ui.failed = failed || self.ui.project["changes"].is_null()
                 }
                 cx.notify()
             }
-            "browse" | "patch" if id == self.selected && self.ui.panel == op => {
+            "browser-preview" | "browse" | "patch"
+                if id == self.selected && self.ui.panel == op =>
+            {
+                if op == "browser-preview" {
+                    use base64::Engine;
+                    self.panels.browser_frame = result
+                        .get_mut("screenshot")
+                        .map(Value::take)
+                        .and_then(|s| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(s.as_str()?)
+                                .ok()
+                        })
+                        .map(|bytes| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)));
+                }
                 self.ui.failed = result.is_null();
                 self.ui.data = result;
                 cx.notify()
@@ -581,9 +635,13 @@ impl Desktop {
                     if let Some(row) = rows.iter().find(|t| t["id"] == self.selected) {
                         if let Some(old) = self.current() {
                             if old["workspace"] != row["workspace"] {
+                                self.ui.panel = "";
                                 self.ui.project = row["workspaceViews"].clone();
                                 self.request("open");
                             } else if old["viewRevision"] != row["viewRevision"] {
+                                if matches!(self.ui.panel, "browse" | "review") {
+                                    self.open_workbench(cx)
+                                }
                                 self.request("workspace")
                             }
                         }
@@ -601,6 +659,16 @@ impl Desktop {
                         };
                         if stale || row["activeRun"].is_string() != self.running {
                             self.request("update")
+                        }
+                    }
+                    // Consume explicit terminal handoffs even when the sidebar is unchanged.
+                    let handoff = shun_services::profile_dir().join("open-conversation");
+                    if let Ok(target) = std::fs::read_to_string(&handoff) {
+                        let _ = std::fs::remove_file(&handoff);
+                        if rows.iter().any(|t| t["id"] == target) {
+                            self.tasks = std::mem::take(result.as_array_mut().unwrap());
+                            self.select(target, w, cx);
+                            return;
                         }
                     }
                     if !changed && rows == &self.tasks {
@@ -736,6 +804,7 @@ impl Desktop {
                         draft.update(cx, |v, cx| v.reset(w, cx))
                     }
                     if id == self.selected {
+                        self.preview_presented = false;
                         self.running = true;
                         self.request("update")
                     }
@@ -782,7 +851,26 @@ impl Desktop {
                         self.request("workspace")
                     }
                     self.sequence = result["sequence"].as_u64();
+                    if !self.running && result["activeRun"].is_string() {
+                        self.preview_presented = false;
+                    }
                     self.running = result["activeRun"].is_string();
+                    if self.running && self.turns.iter().rev().any(|t| t["waiting"] == "now") {
+                        self.progress_clock.get_or_insert_with(|| {
+                            cx.spawn(async move |this, cx| {
+                                loop {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_secs(1))
+                                        .await;
+                                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                                        break;
+                                    }
+                                }
+                            })
+                        });
+                    } else {
+                        self.progress_clock = None;
+                    }
                     #[cfg(feature = "visual-check")]
                     if std::env::args().any(|a| a == "--stream-check")
                         && let Ok(path) = std::env::var("SHUN_FRAME")
@@ -808,13 +896,18 @@ impl Desktop {
                     // Keep the newest question and reply in a single viewport-height row.
                     let previous = self.exchange;
                     let appended = self.turns.get(old_len..).unwrap_or_default();
-                    let sent = appended.iter().rposition(|t| t["role"] == "user")
+                    let sent = appended
+                        .iter()
+                        .rposition(|t| t["role"] == "user")
                         .map(|offset| old_len + offset);
                     self.exchange = if op == "open" {
-                        self.running.then(|| self.turns.iter().rposition(|t| t["role"] == "user")).flatten()
+                        self.running
+                            .then(|| self.turns.iter().rposition(|t| t["role"] == "user"))
+                            .flatten()
                     } else {
                         sent.or(previous)
-                    }.filter(|&i| {
+                    }
+                    .filter(|&i| {
                         self.turns.get(i).is_some_and(|t| t["role"] == "user")
                             && !self.turns[i..].iter().any(|t| t["updateTask"].is_string())
                     });
@@ -824,6 +917,9 @@ impl Desktop {
                         self.scroll.set_follow_mode(FollowMode::Tail);
                         if std::env::args().any(|arg| arg == "--probe") {
                             println!("turns-ready {new}");
+                            if let Some(key)=std::env::args().find_map(|a|match a.as_str(){"--files-panel"=>Some("browse"),"--git-panel"=>Some("review"),_=>None}){
+                                self.panel(key,cx);
+                            }
                             #[cfg(feature = "visual-check")]
                             if !std::env::args().any(|a| a == "--stream-check")
                                 && let Ok(path) = std::env::var("SHUN_FRAME")
@@ -835,8 +931,8 @@ impl Desktop {
                                     visual::check(w, cx, path.clone());
                                 }
                                 if std::env::args().any(|a| a == "--delete-check") {
-                                    self.ui.nav_id=id.clone();
-                                    self.ui.panel="delete";
+                                    self.ui.nav_id = id.clone();
+                                    self.ui.panel = "delete";
                                 }
                                 if std::env::args().any(|a| a == "--usage") {
                                     self.ui.panel = "context";
@@ -976,6 +1072,21 @@ impl Render for Desktop {
             self.mark = chrome::assistant_mark();
             self.mark_accent = theme::accent();
         }
+        #[cfg(target_os = "macos")]
+        let plugin_width = self.mount_plugin(w,cx);
+        #[cfg(not(target_os = "macos"))]
+        let plugin_width = 0.;
+        let workbench_open = self.has_rail()
+            && match self.ui.panel {
+                "review" => self.ui.project["review"] == true,
+                "browse" => self.ui.project["files"] == true,
+                _ => false,
+            };
+        let plugin_width = if workbench_open {
+            self.workbench_width(f32::from(w.viewport_size().width))
+        } else {
+            plugin_width
+        };
         let hub = matches!(self.ui.panel, "plugins" | "skills");
         let personal = self.personal();
         let overlay = self.terminal.is_none()
@@ -1006,9 +1117,7 @@ impl Render for Desktop {
                     .items_center()
                     .justify_center()
                     .gap(px(22.))
-                    .when(!personal, |d| {
-                        d.child(img(self.logo.clone()).size(px(56.)))
-                    })
+                    .when(!personal, |d| d.child(img(self.logo.clone()).size(px(56.))))
                     .child(
                         div()
                             .font_family("Shun Serif 520")
@@ -1027,25 +1136,34 @@ impl Render for Desktop {
             let height = measured.clone();
             let top = if personal { 84. } else { 0. };
             let bottom = if overlay { motion::FEED_FADE } else { 0. };
-            feed = feed.relative().child(
-                canvas(move |bounds, _, _| measured.set(bounds.size.height), |_, _, _, _| {})
-                    .absolute().inset_0(),
-            ).child(
-                gpui::list(self.scroll.clone(), move |index, _, cx| {
-                    let state = view.read(cx);
-                    if state.exchange != Some(index) {
-                        return transcript::turn(view.clone(), index, cx);
-                    }
-                    let end = state.turns.len();
-                    div().w_full()
-                        .min_h((height.get() - px(top + bottom)).max(px(0.)))
-                        .when(!personal && index != 0, |d| d.pt(px(35.)))
-                        .children((index..end).map(|i| transcript::turn(view.clone(), i, cx)))
-                        .into_any_element()
-                })
-                .size_full()
-                .pb(px(bottom)).pt(px(top)),
-            );
+            feed = feed
+                .relative()
+                .child(
+                    canvas(
+                        move |bounds, _, _| measured.set(bounds.size.height),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    gpui::list(self.scroll.clone(), move |index, _, cx| {
+                        let state = view.read(cx);
+                        if state.exchange != Some(index) {
+                            return transcript::turn(view.clone(), index, cx);
+                        }
+                        let end = state.turns.len();
+                        div()
+                            .w_full()
+                            .min_h((height.get() - px(top + bottom)).max(px(0.)))
+                            .when(!personal && index != 0, |d| d.pt(px(35.)))
+                            .children((index..end).map(|i| transcript::turn(view.clone(), i, cx)))
+                            .into_any_element()
+                    })
+                    .size_full()
+                    .pb(px(bottom))
+                    .pt(px(top)),
+                );
         }
         let mut stage = div()
             .flex_1()
@@ -1076,7 +1194,7 @@ impl Render for Desktop {
             }
             stage = stage.child(self.terminal_panel(w, cx));
         } else {
-            #[cfg(feature="visual-check")]
+            #[cfg(feature = "visual-check")]
             let view = cx.weak_entity();
             // Let flex lay out the feed and editor together, including soft wraps.
             let composer = div()
@@ -1088,20 +1206,26 @@ impl Render for Desktop {
                 .when(overlay, |d| {
                     d.relative().pb(px(12.)).child(motion::dock_fade())
                 });
-            #[cfg(feature="visual-check")]
-            let composer = composer.child(canvas(move |bounds, _, cx| {
-                let _ = view.update(cx, |s, _| s.dock_height = bounds.size.height);
-            }, |_, _, _, _| {}).absolute().inset_0());
-            let composer = composer
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(876.))
-                        .px(px(28.))
-                        .flex()
-                        .flex_col()
-                        .child(self.composer_view(w, cx)),
-                );
+            #[cfg(feature = "visual-check")]
+            let composer = composer.child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let _ = view.update(cx, |s, _| s.dock_height = bounds.size.height);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            );
+            let composer = composer.child(
+                div()
+                    .w_full()
+                    .max_w(px(876.))
+                    .px(px(28.))
+                    .flex()
+                    .flex_col()
+                    .child(self.composer_view(w, cx)),
+            );
             stage = stage.child(dock.child(composer));
         }
         if personal {
@@ -1133,6 +1257,14 @@ impl Render for Desktop {
                         .clamp(180., (f32::from(w.viewport_size().height) - 96.).max(180.));
                     cx.notify()
                 }
+                if s.workbench.panel_drag.is_some() && e.dragging() {
+                    s.drag_workbench(f32::from(e.position.x), f32::from(w.viewport_size().width));
+                    cx.notify()
+                }
+                if s.workbench.tree_drag.is_some() && e.dragging() {
+                    s.workbench.drag_tree(f32::from(e.position.x));
+                    cx.notify()
+                }
                 if let Some(offset) = s.ui.resizing
                     && e.dragging()
                 {
@@ -1145,6 +1277,11 @@ impl Render for Desktop {
                 cx.listener(|s, _, _, cx| {
                     if s.prefs.slider.take().is_some(){
                         s.panel_request(json!({"op":"preferences","text":"set","target":{"key":"temperature","value":s.prefs.values["temperature"]}}),cx);
+                    }
+                    let panel_drag = s.workbench.panel_drag.take();
+                    let tree_drag = s.workbench.tree_drag.take();
+                    if panel_drag.is_some() || tree_drag.is_some() {
+                        cx.notify()
                     }
                     if s.ui.resizing.take().is_some() {
                         motion::save_width(s.ui.width);
@@ -1172,11 +1309,13 @@ impl Render for Desktop {
             } else {
                 stage
             })
+            .when(workbench_open,|d|d.child(self.workbench_panel(plugin_width,w,cx))).when(plugin_width > 0. && !workbench_open, |d| d.child(self.plugin_toolbar(plugin_width,cx)))
             .when(self.has_rail(), |d| d.child(self.project_rail(cx)))
+            .when(workbench_open, |d| d.child(self.workbench_divider(plugin_width, w, cx)))
             .when(self.sidebar && self.ui.transition.is_none(), |d| d.child(self.divider(w,cx)))
             .when(self.ui.panel == "settings", |d| d.child(self.settings(cx)))
             .when(
-                !hub && !matches!(self.ui.panel, "" | "context" | "settings" | "schedules"),
+                plugin_width == 0. && !hub && !matches!(self.ui.panel, "" | "context" | "settings" | "schedules"),
                 |d| d.child(self.overlay(w, cx)),
             )
             .when_some(self.preview.as_ref(),|d,p|d.child(p.render(&self.panel_focus,w,cx)))
@@ -1189,6 +1328,12 @@ impl Render for Desktop {
 fn main() {
     #[cfg(target_os = "macos")]
     update::installer();
+    #[cfg(not(target_os = "macos"))]
+    if let Ok(exe) = std::env::current_exe() {
+        let dir = shun_services::profile_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("desktop-path"), exe.to_string_lossy().as_bytes());
+    }
     let start = Instant::now();
     gpui_platform::application().run(move |cx: &mut App| {
         cx.text_system()
@@ -1225,10 +1370,10 @@ fn main() {
             },
             move |w, cx| {
                 let view = cx.new(|cx| Desktop::new(w, cx));
-                #[cfg(feature="visual-check")]
-                if std::env::args().any(|a|a=="--composer-check"){
-                    let input=view.read(cx).drafts[""].clone();
-                    w.on_next_frame(move|w,cx|editor::verify(input,w,cx));
+                #[cfg(feature = "visual-check")]
+                if std::env::args().any(|a| a == "--composer-check") {
+                    let input = view.read(cx).drafts[""].clone();
+                    w.on_next_frame(move |w, cx| editor::verify(input, w, cx));
                 }
                 if std::env::args().any(|a| a == "--probe") {
                     let editor = view.read(cx).drafts[""].clone();

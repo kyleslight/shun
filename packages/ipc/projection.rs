@@ -24,7 +24,17 @@ pub fn project(turns: &mut Vec<V>, env: &V) {
     let e = &p["event"];
     t["lastActivityAt"] = at.clone();
     match text(e, "type") {
+        "preparing_tool" | "reasoning" => {
+            t["waitingForModel"] = json!(true);
+            t["phase"] = json!(match text(e, "name") {
+                "write" | "edit" => "Generating changes",
+                "browser_debug" | "browser_preview_act" => "Preparing preview",
+                _ => "Thinking",
+            });
+        }
         "delta" | "error" => {
+            t["phase"] = V::Null;
+            t["waitingForModel"] = json!(false);
             let delta = text(e, "text");
             if let V::String(s) = &mut t["content"] {
                 s.push_str(delta)
@@ -44,6 +54,8 @@ pub fn project(turns: &mut Vec<V>, env: &V) {
             }
         }
         "tool" => {
+            t["phase"] = V::Null;
+            t["waitingForModel"] = json!(false);
             let tool = &e["tool"];
             for k in ["tools", "timeline"] {
                 if let Some(a) = t[k].as_array_mut() {

@@ -22,6 +22,7 @@ pub use display::render_text;
 mod mobile;
 mod schedule;
 pub mod terminal;
+pub mod workbench;
 mod workspace;
 
 fn text<'a>(v: &'a V, k: &str) -> &'a str {
@@ -38,9 +39,13 @@ fn safe(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
 }
 fn resources() -> Result<PathBuf> {
-    let exe = std::env::current_exe()?;
+    let exe = std::env::current_exe()?.canonicalize()?;
     let bin = exe.parent().context("Missing executable")?;
-    let packaged = bin.join(if cfg!(target_os = "macos") { "../Resources" } else { "Resources" });
+    let packaged = bin.join(if cfg!(target_os = "macos") {
+        "../Resources"
+    } else {
+        "Resources"
+    });
     if packaged.is_dir() {
         return Ok(packaged);
     }
@@ -230,6 +235,10 @@ impl Desktop {
                 ensure!(self.view["task"]["id"] == id, "Changed task");
                 self.plugins.workspace(&self.view["task"], op, t).await
             }
+            "browser-preview" => {
+                ensure!(self.view["task"]["id"] == id, "Changed task");
+                call("preview.open", task).await
+            }
             "plugins" => self.plugins.list(t),
             "hub-close" => Ok(json!(true)),
             "devices" | "pair" | "connect" | "disconnect" | "forget" => {
@@ -392,7 +401,11 @@ impl Runtime {
     }
     pub fn discover(&self, id: V, done: impl FnOnce(V) + Send + 'static) {
         self.executor.spawn(async move {
-            done(call("provider.models", json!({"id":id})).await.unwrap_or(V::Null));
+            done(
+                call("provider.models", json!({"id":id}))
+                    .await
+                    .unwrap_or(V::Null),
+            );
         });
     }
     pub fn request(&mut self, q: &V) -> Result<V> {
@@ -402,5 +415,16 @@ impl Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+pub fn preview_socket() -> PathBuf {
+    home().join("desktop-preview.sock")
+}
+pub fn task_directory(id: &str, workspace: &str) -> PathBuf {
+    if workspace.is_empty() {
+        root().join("standalone").join(id)
+    } else {
+        workspace.into()
     }
 }

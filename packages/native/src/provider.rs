@@ -7,7 +7,8 @@ pub fn client() -> Result<reqwest::Client> {
     }
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(600))
+        // A long, active tool argument stream must finish before it can execute.
+        .read_timeout(Duration::from_secs(600))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     Ok(CLIENT.get_or_init(|| client).clone())
@@ -63,6 +64,9 @@ impl Stream {
             self.reasoning.push_str(t)
         }
         for (i, part) in d["tool_calls"].as_array().into_iter().flatten().enumerate() {
+            if self.calls.is_empty() {
+                emit(json!({"type":"preparing_tool","name":text(&part["function"],"name")}))?;
+            }
             let idx = part["index"].as_u64().unwrap_or(i as u64);
             ensure!(idx < 128, "Too many tool calls");
             let call = self.calls.entry(idx).or_insert_with(
@@ -212,7 +216,8 @@ fn options(p: &V, model: &str, body: &mut V) {
             "max_completion_tokens"
         }] = json!(limit);
     }
-    if let Some(on) = p["reasoning"].as_bool() {
+    if let Some(enabled) = p["reasoning"].as_bool() {
+        let on = enabled && p["reasoningEffort"] != "off";
         if explicit {
             body["thinking"] = json!({"type":if on {"enabled"}else{"disabled"}});
         }
@@ -259,11 +264,16 @@ pub async fn complete(
         .get("content-type")
         .is_some_and(|s| s.as_bytes().starts_with(b"application/json"));
     let mut first_ms = None;
+    let mut tool_ms = None;
+    let mut longest_gap = 0;
+    let mut last_chunk = start;
     if json_body {
         stream.push(&response.json().await?, &emit)?;
         first_ms = Some(start.elapsed().as_millis());
     } else {
         'chunks: while let Some(chunk) = response.chunk().await? {
+            longest_gap = longest_gap.max(last_chunk.elapsed().as_millis());
+            last_chunk = std::time::Instant::now();
             buf.extend_from_slice(&chunk);
             ensure!(buf.len() < 32_000_000, "Model response too large");
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
@@ -278,6 +288,9 @@ pub async fn complete(
                 }
                 if !data.is_empty() {
                     stream.push(&serde_json::from_str(data)?, &emit)?;
+                    if tool_ms.is_none() && !stream.calls.is_empty() {
+                        tool_ms = Some(start.elapsed().as_millis());
+                    }
                     if first_ms.is_none()
                         && (!stream.answer.is_empty()
                             || !stream.reasoning.is_empty()
@@ -295,6 +308,9 @@ pub async fn complete(
             .or_else(|| stream.usage["prompt_tokens_details"]["cached_tokens"].as_u64());
         emit(
             json!({"type":"context","timing":{"headersMs":headers_ms,"firstOutputMs":first_ms,
+                "firstToolMs":tool_ms,"durationMs":start.elapsed().as_millis(),"longestChunkGapMs":longest_gap,
+                "completionTokens":stream.usage["completion_tokens"].as_u64(),
+                "reasoningTokens":stream.usage["completion_tokens_details"]["reasoning_tokens"].as_u64(),
                 "promptTokens":stream.usage["prompt_tokens"].as_u64(),"cachedTokens":cached},"context":{"usedTokens":tokens,"budgetTokens":p["contextWindow"],"state":"ready","exactTokens":true}}),
         )?
     }
@@ -336,6 +352,11 @@ fn selected_model_limits_and_explicit_reasoning_are_respected() {
         body,
         json!({"thinking":{"type":"enabled"},"reasoning_effort":"high","max_tokens":32768,"temperature":1})
     );
+    configure(&mut p, "deepseek-test", &json!({"reasoningEffort":"off"}));
+    let mut body = json!({});
+    options(&p, "deepseek-test", &mut body);
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert!(body.get("reasoning_effort").is_none());
     configure(&mut p, "unknown", &settings);
     let mut body = json!({});
     options(&p, "unknown", &mut body);

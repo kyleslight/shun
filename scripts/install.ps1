@@ -22,7 +22,7 @@ try {
   $bundle = Join-Path $temporary 'shun'
   $version = (Get-Content (Join-Path $bundle 'VERSION') -Raw).Trim()
   if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Shun version.' }
-  & (Join-Path $bundle 'runtime/node.exe') (Join-Path $bundle 'app/bin/shun.mjs') --version
+  & (Join-Path $bundle 'shun.exe') --version
   if ($LASTEXITCODE -ne 0) { throw 'The Shun installation check failed.' }
   $versions = Join-Path $destination 'versions'
   $bin = Join-Path $destination 'bin'
@@ -30,7 +30,7 @@ try {
   $target = Join-Path $versions $version
   if (!(Test-Path $target)) { Move-Item -LiteralPath $bundle -Destination $target }
   # The launcher points to an immutable version; upgrades never replace a running runtime.
-  $launcher = "@echo off`r`ncall `"$target\shun.cmd`" %*`r`n"
+  $launcher = "@echo off`r`n`"$target\shun.exe`" %*`r`n"
   $staged = Join-Path $bin 'shun.cmd.new'
   [IO.File]::WriteAllText($staged, $launcher, [Text.Encoding]::Default)
   Move-Item -Force -LiteralPath $staged -Destination (Join-Path $bin 'shun.cmd')

@@ -5,12 +5,20 @@ use crossterm::{
     execute, terminal as term,
 };
 use std::io::{self, IsTerminal, Write};
-use unicode_width::UnicodeWidthChar;
-
-const HELP:&str="Shun   ·   Enter send   ·   Alt+Enter newline   ·   PgUp/PgDn scroll   ·   Ctrl+D detach
-/trust yes|no  /tasks  /resume ID  /new  /name TITLE  /session  /assistant  /memory  /activity
-/connect URL MODEL  /providers  /model PROVIDER_ID MODEL  /skills  /processes
-/attach PATH  /paste  /images clear  /stop  /continue  /steer TEXT  /queue TEXT  /interrupt TEXT  /quit";
+mod actions;
+mod commands;
+mod editor;
+mod ephemeral;
+mod feed;
+mod integration;
+mod screen;
+use commands::COMMANDS;
+use editor::Editor;
+use event::MouseEventKind as Mouse;
+use feed::*;
+use integration::*;
+use screen::*;
+use std::collections::HashSet;
 
 fn rows(v: &V) -> impl DoubleEndedIterator<Item = &V> {
     v.as_array().into_iter().flatten()
@@ -88,7 +96,10 @@ end run"#,
     out
 }
 pub async fn run(args: Vec<String>) -> Result<()> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    let mut picker = false;
+    let mut explicit_ws = false;
+    let mut ephemeral = false;
     let mut id = String::new();
     let mut workspace = env::current_dir()?;
     let mut resume = false;
@@ -105,18 +116,38 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
-                    "shun [directory] [-c | -r ID] [--no-workspace]\nshun tasks | connect URL MODEL | service status|stop\nshun run|send|status|watch|stop|continue [--task ID] [--json] [--wait] [--file PATH] [MESSAGE]\n{HELP}"
+                    "shun [directory] [-c | -r [ID] | --session ID] [--no-workspace]\nshun tasks | connect URL MODEL | service status|stop\nshun run|send|status|watch|stop|continue [--task ID] [--json] [--wait] [--file PATH] [MESSAGE]\nshun run --ephemeral [--file IMAGE] MESSAGE (no tools or saved task)\nIn the terminal:\n{}\nCtrl+D detach · Ctrl+C stop or return home · Ctrl+O toggle details",
+                    COMMANDS
+                        .iter()
+                        .map(|(k, d)| format!("{k:16} {d}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
                 );
                 return Ok(());
             }
-            "--task" | "-r" | "--resume" => id = args.next().context("Task ID required")?,
+            "--task" | "--session" => id = args.next().context("Task ID required")?,
+            "-r" | "--resume" => {
+                if args
+                    .peek()
+                    .is_some_and(|s| !s.starts_with('-') && !Path::new(s).is_dir())
+                {
+                    id = args.next().unwrap()
+                } else {
+                    picker = true
+                }
+            }
             "--workspace" | "-w" => {
+                explicit_ws = true;
                 workspace = PathBuf::from(args.next().context("Directory required")?)
             }
-            "--no-workspace" => workspace = PathBuf::new(),
+            "--no-workspace" => {
+                explicit_ws = true;
+                workspace = PathBuf::new()
+            }
             "-c" | "--continue" => resume = true,
             "--json" => json_out = true,
             "--wait" => wait = true,
+            "--ephemeral" => ephemeral = true,
             "--queue" => mode = "followUp",
             "--interrupt" => mode = "interrupt",
             "--file" | "--attach" => files.push(args.next().context("File required")?),
@@ -158,7 +189,11 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             id = words.get(1).context("Specify --task ID")?.clone()
         }
         "run" | "send" | "status" | "stop" | "interrupt" | "watch" | "continue" | "" => {}
-        path => workspace = path.into(),
+        "desktop" => return open_desktop(&id),
+        path => {
+            ensure!(!explicit_ws, "Provide only one workspace");
+            workspace = path.into()
+        }
     }
     if !workspace.as_os_str().is_empty() {
         workspace = workspace.canonicalize()?
@@ -171,15 +206,21 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         !interactive || io::stdin().is_terminal(),
         "Use shun run MESSAGE outside a terminal"
     );
+    if interactive && cmd.is_empty() && !explicit_ws {
+        workspace = PathBuf::new()
+    }
+    ensure!(
+        (resume as u8 + picker as u8 + (!id.is_empty()) as u8) <= 1,
+        "Choose one session option"
+    );
     if resume {
         let all = call("task.list", json!({})).await?;
-        id = text(
-            rows(&all)
-                .find(|x| x["workspace"] == json!(workspace))
-                .context("No conversation in this workspace")?,
-            "id",
-        )
-        .into()
+        if let Some(t) = rows(&all).find(|t| t["workspace"] == json!(workspace)) {
+            id = text(t, "id").into()
+        }
+    }
+    if interactive {
+        return screen(id, workspace, picker).await;
     }
     let message = if cmd == "continue" {
         "Continue".to_string()
@@ -192,15 +233,17 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             "Enter a message"
         )
     }
+    if ephemeral {
+        ensure!(cmd == "run" && id.is_empty() && !resume && !picker && !json_out,
+            "Use shun run --ephemeral [--file IMAGE] MESSAGE");
+        return ephemeral::run(&message, &files).await;
+    }
     if id.is_empty() {
         id = text(
             &call("task.create", json!({"workspace":workspace})).await?,
             "id",
         )
         .into()
-    }
-    if interactive {
-        return screen(id).await;
     }
     let target = json!({"taskId":id});
     if matches!(cmd, "interrupt" | "stop") {
@@ -269,339 +312,328 @@ impl Drop for Restore {
             io::stdout(),
             cursor::Show,
             event::DisableBracketedPaste,
+            event::DisableMouseCapture,
             term::LeaveAlternateScreen
         );
         let _ = term::disable_raw_mode();
     }
 }
+#[derive(Default)]
 struct Ui {
     id: String,
     view: V,
     files: Vec<V>,
+    preview: Vec<String>,
     notice: String,
-    scroll: usize,
+    until: u64,
+    git: String,
+    drafts: HashMap<String, (Editor, Vec<V>)>,
+    expanded: HashSet<String>,
+    hits: HashMap<usize, String>,
+    limit: usize,
+    scroll: Option<usize>,
+    top: usize,
+    max_scroll: usize,
+    feed_start: usize,
+    feed_end: usize,
 }
 impl Ui {
-    async fn submit(&mut self, line: &str) -> Result<()> {
-        let (cmd, arg) = line.split_once(' ').unwrap_or((line, ""));
-        let id = &self.id;
-        let target = json!({"taskId":id});
-        self.notice = match cmd {
-            "/help" => HELP.into(),
-            "/trust" => {
-                ensure!(matches!(arg, "yes" | "no"), "Use /trust yes or /trust no");
-                call("task.trust", json!({"taskId":id,"trusted":arg=="yes"})).await?;
-                "Updated project trust".into()
+    fn toast(&mut self, s: &str) {
+        self.notice = s.to_owned();
+        self.until = now() + 6000
+    }
+    fn inspect(&mut self, title: &str, content: &str) -> Result<()> {
+        let mut top: usize = 0;
+        loop {
+            let (w, h) = term::size()?;
+            let w = (w as usize).saturating_sub(2).max(6);
+            let mut panel = vec![label(title, PINK, w)];
+            let lines = body(
+                if content.is_empty() {
+                    "No entries."
+                } else {
+                    content
+                },
+                w,
+                false,
+            );
+            let count = (h as usize).saturating_sub(9).max(1);
+            top = top.min(lines.len().saturating_sub(count));
+            panel.extend(lines.into_iter().skip(top).take(count));
+            panel.push(label("↑/↓ scroll · Esc close", DIM, w));
+            self.draw(&Editor::default(), Some(&panel), false, &[])?;
+            if let Event::Key(k) = event::read()?
+                && k.kind != KeyEventKind::Release
+            {
+                match k.code {
+                    K::Up => top = top.saturating_sub(1),
+                    K::Down => top += 1,
+                    K::PageDown => top += count,
+                    K::PageUp => top = top.saturating_sub(count),
+                    _ => break,
+                }
             }
-            "/tasks" => list(&call("task.list", json!({})).await?),
-            "/session" => self.view["task"].to_string(),
-            "/resume" | "/assistant" | "/new" | "/clear" => {
-                let next = match cmd {
-                    "/resume" => arg.to_owned(),
-                    "/assistant" => {
-                        text(&call("assistant.open", json!({})).await?, "id").to_owned()
+        }
+        Ok(())
+    }
+    async fn select(&mut self, next: String, e: &mut Editor) -> Result<()> {
+        let view = call("task.snapshot", json!({"taskId":next})).await?;
+        if !self.id.is_empty() {
+            self.drafts.insert(
+                self.id.clone(),
+                (std::mem::take(e), std::mem::take(&mut self.files)),
+            );
+        }
+        (*e, self.files) = self.drafts.remove(&next).unwrap_or_default();
+        self.id = next;
+        self.view = view;
+        self.preview.clear();
+        self.expanded.clear();
+        self.limit = 24;
+        self.scroll = None;
+        self.until = 0;
+        self.git.clear();
+        Ok(())
+    }
+    fn scroll_by(&mut self, delta: isize) {
+        let top = self.top.saturating_add_signed(delta).min(self.max_scroll);
+        self.scroll = (top < self.max_scroll).then_some(top)
+    }
+    async fn refresh(&mut self) -> Result<bool> {
+        let diff = call(
+            "task.events",
+            json!({"taskId":self.id,"after":self.view["sequence"]}),
+        )
+        .await?;
+        if diff["sequence"] == self.view["sequence"]
+            && diff["task"] == self.view["task"]
+            && diff["activeRun"] == self.view["activeRun"]
+        {
+            return Ok(false);
+        }
+        if diff["sequence"].as_u64() < self.view["sequence"].as_u64() {
+            self.view = call("task.snapshot", json!({"taskId":self.id})).await?;
+            return Ok(true);
+        }
+        if let Some(turns) = self.view["turns"].as_array_mut() {
+            for row in rows(&diff["events"]) {
+                project(turns, row)
+            }
+        }
+        for key in ["task", "sequence", "activeRun"] {
+            self.view[key] = diff[key].clone()
+        }
+        Ok(true)
+    }
+    async fn interact(&mut self, e: &mut Editor) -> Result<()> {
+        let mut last_interrupt = 0;
+        let mut poll = 0;
+        let mut dirty = true;
+        let mut git_at = 0;
+        let mut git_ws = String::new();
+        let (send, recv) = std::sync::mpsc::channel();
+        loop {
+            let active = self.view["activeRun"].is_string();
+            if now() >= poll {
+                dirty |= match self.refresh().await {
+                    Ok(changed) => changed || active,
+                    Err(_) => {
+                        self.toast("Disconnected. Shun will reconnect; your draft is preserved.");
+                        true
                     }
-                    _ => text(
-                        &call(
-                            "task.create",
-                            json!({"workspace":self.view["task"]["workspace"]}),
-                        )
-                        .await?,
-                        "id",
-                    )
-                    .to_owned(),
                 };
-                self.view = call("task.snapshot", json!({"taskId":next})).await?;
-                self.id = next;
-                self.files.clear();
-                String::new()
+                poll = now() + if active { 100 } else { 250 };
             }
-            "/attach" | "/paste" => {
-                let f = if cmd == "/paste" {
-                    clipboard(id).await?
-                } else {
-                    attach_file(id, Path::new(arg.trim())).await?
-                };
-                self.files.push(f);
-                String::new()
+            if self.until != 0 && now() >= self.until {
+                self.until = 0;
+                dirty = true
             }
-            "/images" => {
-                if arg == "clear" {
-                    self.files.clear()
+            let ws = text(&self.view["task"], "workspace");
+            if git_ws != ws || now() >= git_at {
+                git_ws = ws.to_owned();
+                git_at = now() + 5000;
+                let folder = git_ws.clone();
+                let tx = send.clone();
+                std::thread::spawn(move || {
+                    let git = git_status(&folder);
+                    let _ = tx.send((folder, git));
+                });
+            }
+            if let Ok((folder, git)) = recv.try_recv()
+                && folder == ws
+                && self.git != git
+            {
+                self.git = git;
+                dirty = true
+            }
+            if dirty {
+                let items = suggestions(e, ws);
+                if e.selection >= items.len() {
+                    e.selection = 0
                 }
-                String::new()
+                self.draw(e, None, false, &items)?;
+                dirty = false;
             }
-            "/stop" => {
-                call("task.stop", target).await?;
-                "Stopped".into()
+            if !event::poll(Duration::from_millis(50))? {
+                continue;
             }
-            "/name" => {
-                call("task.rename", json!({"taskId":id,"title":arg})).await?;
-                String::new()
-            }
-            "/memory" | "/activity" => {
-                let v = call("assistant.overview", json!({})).await?;
-                if cmd == "/memory" {
-                    rows(&v["memories"])
-                        .map(|x| text(x, "text"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                } else {
-                    list(&v["runs"])
+            dirty = true;
+            match event::read()? {
+                Event::Paste(s) => {
+                    let path = pasted_path(&s);
+                    if path.is_some() || s.is_empty() {
+                        match self.attach(path.as_deref()).await {
+                            Ok(()) => continue,
+                            Err(err) => self.toast(&err.to_string()),
+                        }
+                    }
+                    e.checkpoint();
+                    e.insert(&s.replace("\r\n", "\n").replace('\r', "\n"));
                 }
+                Event::Mouse(m) => match m.kind {
+                    Mouse::ScrollUp => self.scroll_by(-3),
+                    Mouse::ScrollDown => self.scroll_by(3),
+                    Mouse::Down(event::MouseButton::Left) => {
+                        let r = m.row as usize;
+                        if (self.feed_start..self.feed_end).contains(&r)
+                            && let Some(id) = self.hits.get(&(r - self.feed_start + self.top))
+                        {
+                            if id.is_empty() {
+                                self.limit += 24
+                            } else if !self.expanded.remove(id) {
+                                self.expanded.insert(id.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    let ctrl = k.modifiers.contains(M::CONTROL);
+                    let items = suggestions(e, text(&self.view["task"], "workspace"));
+                    let n = items.len();
+                    match k.code {
+                        K::Char('d') if ctrl && e.value.is_empty() => break,
+                        K::Char('c') if ctrl => {
+                            if self.view["activeRun"].is_string() {
+                                if let Err(err) = self.submit("/stop", e).await {
+                                    self.toast(&err.to_string())
+                                }
+                                poll = 0
+                            } else if rows(&self.view["turns"]).next().is_some() {
+                                if let Err(err) = self.submit("/new", e).await {
+                                    self.toast(&err.to_string())
+                                }
+                            } else if now().saturating_sub(last_interrupt) < 500 {
+                                break;
+                            } else {
+                                last_interrupt = now();
+                                e.reset();
+                                self.toast("Press Ctrl+C again to exit.")
+                            }
+                        }
+                        K::Char('o') if ctrl => {
+                            let ids: HashSet<_> = rows(&self.view["turns"])
+                                .filter(|t| rows(&t["tools"]).next().is_some())
+                                .map(|t| text(t, "id").to_owned())
+                                .collect();
+                            if ids.is_subset(&self.expanded) {
+                                self.expanded.clear()
+                            } else {
+                                self.expanded = ids
+                            }
+                        }
+                        K::Char('v') if ctrl || k.modifiers.contains(M::SUPER) => {
+                            if let Err(err) = self.attach(None).await {
+                                self.toast(&err.to_string())
+                            }
+                        }
+                        K::Esc => {
+                            e.dismissed = true;
+                            self.until = 0;
+                            self.preview.clear()
+                        }
+                        K::Up if n > 0 => e.selection = (e.selection + n - 1) % n,
+                        K::Down if n > 0 => e.selection = (e.selection + 1) % n,
+                        K::Tab if n > 0 => {
+                            let mut next = items[e.selection % n].0.clone();
+                            if next.starts_with('/') && !next.contains(' ') {
+                                next.push(' ')
+                            }
+                            e.set(next)
+                        }
+                        K::Enter if k.modifiers.is_empty() => {
+                            if n > 0 && !e.value.contains(' ') && e.value.starts_with('/') {
+                                e.set(items[e.selection % n].0.clone())
+                            }
+                            let line = e.value.clone();
+                            if matches!(line.trim(), "/quit" | "/exit") {
+                                break;
+                            }
+                            if line.starts_with('/') {
+                                e.reset()
+                            }
+                            if let Err(err) = self.submit(&line, e).await {
+                                self.toast(&err.to_string())
+                            }
+                            poll = 0
+                        }
+                        K::PageUp => self.scroll_by(-10),
+                        K::PageDown => self.scroll_by(10),
+                        _ => e.key(k),
+                    }
+                }
+                _ => {}
             }
-            "/skills" => rows(&call("skill.list", target).await?)
-                .map(|v| text(v, "name"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            "/processes" => rows(&call("background.list", target).await?)
-                .filter(|v| v["taskId"] == *id)
-                .map(|v| format!("{}  {}", v["id"], v["state"]))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            "/providers" => rows(&call("configuration", json!({})).await?["providers"])
-                .map(|v| format!("{}  {}", text(v, "id"), text(v, "name")))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            "/model" | "/connect" => {
-                let (p, m) = arg.split_once(' ').context("Specify provider and model")?;
-                let pid = if cmd == "/connect" {
-                    configure(p, m).await?["providerId"].clone()
-                } else {
-                    json!(p)
-                };
-                call(
-                    "model.select",
-                    json!({"taskId":id,"providerId":pid,"model":m}),
-                )
-                .await?;
-                String::new()
-            }
-            _ => {
-                let (msg, mode) = match cmd {
-                    "/queue" => (arg, "followUp"),
-                    "/interrupt" => (arg, "interrupt"),
-                    "/steer" => (arg, "steer"),
-                    "/continue" => ("Continue", "steer"),
-                    _ => (line, "steer"),
-                };
-                let ids = self.files.iter().map(|f| &f["id"]).collect::<Vec<_>>();
-                call(
-                    "task.input",
-                    json!({"taskId":id,"text":msg,"attachments":ids,"mode":mode}),
-                )
-                .await?;
-                self.files.clear();
-                String::new()
-            }
-        };
-        self.scroll = 0;
-        Ok(())
-    }
-    fn draw(&mut self, input: &[char], pos: usize) -> Result<()> {
-        let (w, h) = term::size()?;
-        if w < 8 || h < 5 {
-            return Ok(());
         }
-        let width = (w - 1) as usize;
-        let mut lines = vec![String::new()];
-        for t in rows(&self.view["turns"]) {
-            lines.push(if t["role"] == "user" {
-                "You".into()
-            } else {
-                "Shun".into()
-            });
-            for tool in rows(&t["tools"]) {
-                lines.push(format!(
-                    "  {} · {}",
-                    text(tool, "name"),
-                    text(tool, "state")
-                ))
-            }
-            lines.extend(wrap(text(t, "content"), width));
-            lines.push(String::new())
-        }
-        lines.extend(wrap(&self.notice, width));
-        let prefix = format!("› {}", input[..pos].iter().collect::<String>());
-        let before = wrap(&prefix, width);
-        let editor = wrap(&format!("› {}", input.iter().collect::<String>()), width);
-        let start = before.len().saturating_sub((h as usize / 3).max(1));
-        let visible = &editor[start..editor.len().min(start + h as usize / 3)];
-        let n = h as usize - visible.len() - 2;
-        self.scroll = self.scroll.min(lines.len().saturating_sub(n));
-        let end = lines.len() - self.scroll;
-        let title = format!(
-            " Shun   {}   {}",
-            text(&self.view["task"], "model"),
-            text(&self.view["task"], "title")
-        );
-        let status = format!(
-            " {}   /help   {}",
-            if self.view["activeRun"].is_string() {
-                "Working · Ctrl+C stop"
-            } else {
-                "Ready"
-            },
-            self.files
-                .iter()
-                .map(|f| text(f, "name"))
-                .collect::<Vec<_>>()
-                .join("  ")
-        );
-        let mut out = format!("\x1b[H\x1b[2J\x1b[1;36m{}\x1b[0m", &wrap(&title, width)[0]);
-        for line in &lines[end.saturating_sub(n)..end] {
-            out.push_str("\r\n");
-            out.push_str(&wrap(line, width)[0])
-        }
-        out.push_str(&format!(
-            "\x1b[{};1H\x1b[2m{}\x1b[0m\r\n{}",
-            n + 2,
-            &wrap(&status, width)[0],
-            visible.join("\r\n")
-        ));
-        let x = unicode_width::UnicodeWidthStr::width(before.last().unwrap().as_str());
-        print!("{out}\x1b[{};{}H", n + 2 + before.len() - start, x + 1);
-        io::stdout().flush()?;
         Ok(())
     }
 }
-fn wrap(s: &str, w: usize) -> Vec<String> {
-    let mut out = vec![String::new()];
-    let mut col = 0;
-    for c in clean(s).chars() {
-        let size = c.width().unwrap_or(0);
-        if c == '\n' || col + size > w {
-            out.push(String::new());
-            col = 0
-        }
-        if c != '\n' {
-            out.last_mut().unwrap().push(c);
-            col += size
-        }
-    }
-    out
-}
-async fn screen(id: String) -> Result<()> {
-    let view = call("task.snapshot", json!({"taskId":id})).await?;
-    let mut ui = Ui {
-        id,
-        view,
-        files: vec![],
-        notice: String::new(),
-        scroll: 0,
-    };
+async fn screen(id: String, workspace: PathBuf, picker: bool) -> Result<()> {
+    ensure!(
+        io::stdout().is_terminal(),
+        "Interactive Shun needs a terminal"
+    );
     term::enable_raw_mode()?;
-    let _guard = Restore;
+    let guard = Restore;
     execute!(
         io::stdout(),
         term::EnterAlternateScreen,
-        event::EnableBracketedPaste
+        event::EnableBracketedPaste,
+        event::EnableMouseCapture
     )?;
-    let mut input = Vec::<char>::new();
-    let mut pos = 0;
-    let mut dirty = true;
-    let mut refresh = false;
-    let mut last = std::time::Instant::now();
-    loop {
-        if refresh
-            || last.elapsed().as_millis()
-                >= if ui.view["activeRun"].is_string() {
-                    120
-                } else {
-                    1800
-                }
-        {
-            let diff = call(
-                "task.events",
-                json!({"taskId":ui.id,"after":ui.view["sequence"]}),
-            )
-            .await?;
-            if refresh
-                || diff["sequence"] != ui.view["sequence"]
-                || diff["activeRun"] != ui.view["activeRun"]
-            {
-                if let Some(turns) = ui.view["turns"].as_array_mut() {
-                    for row in rows(&diff["events"]) {
-                        project(turns, row)
-                    }
-                }
-                for key in ["sequence", "task", "activeRun"] {
-                    ui.view[key] = diff[key].clone()
-                }
-                dirty = true
-            }
-            last = std::time::Instant::now();
-            refresh = false
+    let mut ui = Ui {
+        view: json!({"task":{"workspace":workspace}}),
+        ..Ui::default()
+    };
+    let mut editor = Editor::default();
+    let setup = ui.setup().await;
+    let next = if picker {
+        match ui.session(true).await {
+            Ok(id) => id,
+            Err(err) if err.to_string() == "Cancelled." => return Ok(()),
+            Err(err) => return Err(err),
         }
-        if dirty {
-            ui.draw(&input, pos)?;
-            dirty = false
+    } else if id.is_empty() {
+        ui.create("").await?
+    } else {
+        id
+    };
+    ui.select(next, &mut editor).await?;
+    if let Err(err) = setup {
+        ui.toast(&format!(
+            "{err} Use /providers, /model, or /new to continue."
+        ))
+    }
+    ui.interact(&mut editor).await?;
+    drop(guard);
+    if rows(&ui.view["turns"]).next().is_some() {
+        if ui.view["activeRun"].is_string() {
+            println!("Task continues running in Shun.")
         }
-        if !event::poll(Duration::from_millis(60))? {
-            continue;
-        }
-        dirty = true;
-        match event::read()? {
-            Event::Paste(s) => {
-                for c in clean(&s.replace("\r\n", "\n").replace('\r', "\n")).chars() {
-                    input.insert(pos, c);
-                    pos += 1
-                }
-            }
-            Event::Key(k) if k.kind != KeyEventKind::Release => match k.code {
-                K::Char('d') if k.modifiers.contains(M::CONTROL) => break,
-                K::Char('c') if k.modifiers.contains(M::CONTROL) => {
-                    if ui.view["activeRun"].is_string() {
-                        ui.submit("/stop").await?;
-                        refresh = true
-                    } else if input.is_empty() {
-                        break;
-                    } else {
-                        input.clear();
-                        pos = 0
-                    }
-                }
-                K::Enter if k.modifiers.is_empty() => {
-                    let line = input.iter().collect::<String>();
-                    if matches!(line.as_str(), "/quit" | "/exit") {
-                        break;
-                    }
-                    match ui.submit(&line).await {
-                        Ok(()) => {
-                            input.clear();
-                            pos = 0;
-                            refresh = true
-                        }
-                        Err(e) => ui.notice = e.to_string(),
-                    }
-                }
-                K::Enter => {
-                    input.insert(pos, '\n');
-                    pos += 1
-                }
-                K::Char(c) if !k.modifiers.contains(M::CONTROL) => {
-                    input.insert(pos, c);
-                    pos += 1
-                }
-                K::Backspace if pos > 0 => {
-                    pos -= 1;
-                    input.remove(pos);
-                }
-                K::Delete if pos < input.len() => {
-                    input.remove(pos);
-                }
-                K::Left => pos = pos.saturating_sub(1),
-                K::Right => pos = (pos + 1).min(input.len()),
-                K::Home => pos = 0,
-                K::End => pos = input.len(),
-                K::Up => ui.scroll += 1,
-                K::Down => ui.scroll = ui.scroll.saturating_sub(1),
-                K::PageUp => ui.scroll += 10,
-                K::PageDown => ui.scroll = ui.scroll.saturating_sub(10),
-                _ => {}
-            },
-            _ => {}
-        }
+        println!(
+            "Resume this conversation:\n  shun --session {}",
+            clean(&ui.id)
+        )
     }
     Ok(())
 }

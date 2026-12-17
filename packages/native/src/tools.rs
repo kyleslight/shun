@@ -24,13 +24,34 @@ async fn capture(
     }
     Ok(out)
 }
-fn working(t: &V) -> PathBuf {
+pub fn working(t: &V) -> PathBuf {
     let ws = text(t, "workspace");
     if ws.is_empty() {
         root().join("standalone").join(text(t, "id"))
     } else {
         ws.into()
     }
+}
+fn first_standalone(task: &V, config: &V, cwd: &Path) -> Result<bool> {
+    Ok(text(task, "workspace").is_empty()
+        && task["purpose"].is_null()
+        && task["hasMessages"] != true
+        && config["executionStrategy"] != "deliberate"
+        && fs::read_dir(cwd)?.next().is_none())
+}
+
+#[test]
+fn standalone_guidance_is_limited_to_a_fresh_empty_directory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let empty = json!({});
+    assert!(first_standalone(&empty, &empty, dir.path())?);
+    for task in [json!({"purpose":"assistant"}), json!({"workspace":dir.path()}), json!({"hasMessages":true})] {
+        assert!(!first_standalone(&task, &empty, dir.path())?);
+    }
+    assert!(!first_standalone(&empty, &json!({"executionStrategy":"deliberate"}), dir.path())?);
+    fs::write(dir.path().join("notes"), "existing")?;
+    assert!(!first_standalone(&empty, &empty, dir.path())?);
+    Ok(())
 }
 pub fn context(s: &State, t: &V) -> Result<Vec<V>> {
     let cwd = working(t);
@@ -45,12 +66,18 @@ pub fn context(s: &State, t: &V) -> Result<Vec<V>> {
             cwd.display()
         )
     } else {
-        format!(
-            "You are Shun, a coding assistant. Current working directory: {}. Use the available tools to carry out the user's requests. Report errors accurately. Read attached files by their attachment IDs.",
-            cwd.display()
-        )
+        "You are Shun, a coding assistant. Use the available tools to carry out the user's requests. Report errors accurately. Read attached files by their attachment IDs.".to_owned()
     };
-    prompt.push_str(&format!("\nToday is {}. Write progress narration and final answers in the user’s language. Follow the user’s requested scope. Give simple questions a brief direct answer, with only the detail needed to resolve them. Discover relevant installed capabilities before improvising shell scripts.\n",jiff::Zoned::now().date()));
+    if preview::enabled() {
+        prompt.push_str("\nBrowser Preview is ready. For development servers use background_start with preview_url. For standalone HTML, browser_debug serves the path on a local port. Both browser_debug and browser_preview_act accept steps. Batch known sequences when later actions do not depend on interpreting earlier results. Continue on the same page with browser_preview_act to keep state. Time advances between calls. Inspect intermediate and final states, screenshots, console and network evidence as appropriate. A changed canvas fingerprint shows pixels changed, not that behavior is correct. No shell browser setup or dependency probing is needed.");
+    }
+    prompt.push_str(&format!("\nToday is {}. Write progress narration and final answers in the user’s language. Follow the user’s requested scope. Give simple questions a brief direct answer, with only the detail needed to resolve them. Use the listed capabilities directly. For implementation, inspect only what is needed for the next change. In an empty workspace start with a small working version, then test and refine it. Group independent reads. Avoid repeating directory checks or probing dependencies before a concrete need. Load a relevant Skill on demand by reading its listed SKILL.md. Use its documented entry points, and consult additional references only when they resolve a specific question.\n",jiff::Zoned::now().date()));
+    prompt.push_str(match text(&s.config, "executionStrategy") {
+        "fast" => "Group independent work and avoid duplicate setup.",
+        "deliberate" => "Inspect relevant contracts and call paths before editing, then implement once the evidence supports a direction.",
+        _ => "Prefer an early implementation. Use its result to decide whether more investigation is needed.",
+    });
+    prompt.push_str(" Match the implementation to the project and requested quality. Verify the requested behavior, relevant edge cases and regressions. Investigate unexpected results, fix defects and rerun affected checks. Reuse valid evidence and report any unverified behavior accurately.\n");
     prompt.push_str(web::RULES);
     prompt.push_str("\nWhen a research question splits into independent lines of inquiry — different entities, sources, or interpretations that do not depend on each other — use research_fanout to pursue them at once: each explorer gets its own context and the same web tools, and returns findings rather than its reading. Keep a single line in this conversation when the lines depend on one another.");
     prompt.push_str(r#"
@@ -88,6 +115,15 @@ Select fact_lookup for this scope; reserve deep_research for a requested detaile
     }
     if t["purpose"] == "assistant" {
         prompt.push_str("\nFor self-contained public fact questions, go straight to web evidence. Look up personal notes only when personal information is needed. When independent parts need different sources and follow-up reading, start research_fanout in your first call. For multiple variants of one lookup, send one web_search with queries. Group independent page reads in urls and issue independent search and read calls in the same turn.");
+    }
+    if first_standalone(t, &s.config, &cwd)?
+    {
+        prompt.push_str(r#"
+The standalone directory is confirmed empty. Avoid redundant directory scans. Choose an implementation structure appropriate for the task. Begin directly when the requirements are clear. Use relevant skills and tools as needed. Apply the same quality and verification standards as in an existing project."#);
+    }
+    // Keep the per-task directory after the reusable instructions and catalog.
+    if t["purpose"] != "assistant" {
+        prompt.push_str(&format!("\nCurrent working directory: {}", cwd.display()));
     }
     Ok(vec![json!({"role":"system","content":prompt})])
 }
@@ -134,15 +170,36 @@ pub fn schemas(personal: bool) -> V {
         ),
         (
             "background_start",
-            "Start a long-running process owned by this task",
+            "Start a long-running process owned by this task. Register a local development server with preview_url.",
             &["command"],
         ),
         ("background_list", "List this task's processes", &[]),
+        ("background_output", "Read latest output and state of a task process", &["task_id"]),
         ("background_read", "Read process output", &["id"]),
-        ("background_stop", "Stop a task process", &["id"]),
+        ("background_stop", "Stop a task process", &["task_id"]),
     ];
-    let mut tools=defs.iter().map(|(name,description,keys)|{let mut props=json!({});for k in *keys{props[*k]=json!({"type":"string"})}
- json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","required":keys,"properties":props,"additionalProperties":false}}})}).collect();
+    let mut tools = defs.iter().map(|(name, description, keys)| {
+        let mut props = json!({});
+        for key in *keys { props[*key] = json!({"type":"string"}); }
+        if *name == "background_start" {
+            props["preview_url"] = json!({"type":"string","maxLength":2048});
+            props["label"] = json!({"type":"string"});
+            props["wait_until_exit"] = json!({"type":"boolean"});
+        }
+        if *name == "background_output" {
+            props["wait_ms"] = json!({"type":"integer","maximum":30000});
+            props["after_seq"] = json!({"type":"integer"});
+            props["until"] = json!({"type":"string","minLength":1,"maxLength":512});
+            props["max_chars"] = json!({"type":"integer","minimum":1024,"maximum":64000});
+        }
+        json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","required":keys,"properties":props,"additionalProperties":false}}})
+    }).collect();
+    // Share one live read within this registry build. Refresh on every subsequent build.
+    let mut packages = plugins::packages().unwrap_or_default();
+    packages.sort_by(|(a, _), (b, _)| text(a, "id").cmp(text(b, "id")));
+    if resources().is_err() || plugins::preview(&packages) { preview::register(&mut tools); }
+    plugin_package::register(&mut tools, &packages);
+    sites::register(&mut tools, &packages);
     recall::register(&mut tools, personal);
     web::register(&mut tools);
     tools.push(research::schema());
@@ -212,6 +269,28 @@ pub fn job(s: &mut State, method: &str, i: &V) -> Result<V> {
     let output = String::from_utf8_lossy(&bytes);
     Ok(json!({"output":output,"process":j,"chunks":[{"text":output}]}))
 }
+async fn observe(db: &Shared, id: &str, key: &str, args: &V, wait_exit: bool) -> Result<String> {
+    let start = std::time::Instant::now();
+    let timeout = Duration::from_millis(args["wait_ms"].as_u64().unwrap_or(0));
+    let after = args["after_seq"].as_u64().unwrap_or(0) as usize;
+    let limit = args["max_chars"].as_u64().unwrap_or(12000) as usize;
+    loop {
+        let data = job(&mut db.lock().unwrap(), "background.read", &json!({"id":key,"taskId":id}))?;
+        let mut process = data["process"].clone();
+        let output = text(&data, "output");
+        let seq = output.chars().count();
+        let ready = args["until"].as_str().map_or(seq > after, |s| output.contains(s));
+        if process["state"] != "running" || !wait_exit && (ready || start.elapsed() >= timeout) {
+            let first = after.max(seq.saturating_sub(limit));
+            process["output"] = json!(output.chars().skip(first).collect::<String>());
+            process["next_seq"] = json!(seq);
+            process["truncated"] = json!(first > after);
+            return Ok(process.to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 pub async fn execute(
     db: &Shared,
     id: &str,
@@ -228,11 +307,33 @@ pub async fn execute(
         .iter()
         .find(|t| t["function"]["name"] == name)
         .context("Unknown tool")?;
-    let validated = validate(name, &spec["function"]["parameters"], args)?;
+    let mut input = args.clone();
+    if name == "background_stop" && let Some(fields) = input.as_object_mut()
+        && !fields.contains_key("task_id") && let Some(key) = fields.remove("id") {
+        fields.insert("task_id".into(), key);
+    }
+    let validated = validate(name, &spec["function"]["parameters"], &input)?;
     let args = &validated;
+    if matches!(name, "browser_debug" | "browser_preview_act") {
+        let mut snapshot = preview::execute(db, id, &working(&task), name, args).await?;
+        if let Some(path) = snapshot["screenshot"].as_str() {
+            let bytes = fs::read(path)?;
+            let mut attachment = store::attach(id, "preview.png", &bytes)?;
+            let _ = fs::remove_file(path);
+            let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()?.into_dimensions()?;
+            attachment["width"] = json!(width);
+            attachment["height"] = json!(height);
+            snapshot["screenshot"] = attachment["id"].clone();
+            update("attachments", json!([attachment]))?;
+        }
+        return Ok(snapshot.to_string());
+    }
     if name == "assistant_publish" {
         return schedules::publish(&mut db.lock().unwrap(), &task, args);
     }
+    if name.starts_with("sites_"){return sites::execute(&working(&task),name,args).await;}
+    if name.starts_with("plugin_") && name!="plugin_tool_search" { return plugin_package::call(name,text(args,"input")); }
     if name == "plugin_tool_search" {
         return discovery::search(&mut db.lock().unwrap(), id, &registry, args);
     }
@@ -260,7 +361,7 @@ pub async fn execute(
             if let Some(p) = path.parent() {
                 tokio::fs::create_dir_all(p).await?
             }
-            tokio::fs::write(path, text(args, "content")).await?
+            tokio::fs::write(&path, text(args, "content")).await?
         }
         "edit" => {
             let before = tokio::fs::read_to_string(&path).await?;
@@ -269,7 +370,7 @@ pub async fn execute(
                 !old.is_empty() && before.matches(old).count() == 1,
                 "Expected exactly one match"
             );
-            tokio::fs::write(path, before.replacen(old, text(args, "newText"), 1)).await?
+            tokio::fs::write(&path, before.replacen(old, text(args, "newText"), 1)).await?
         }
         "attachment_read" | "attachment_save" => {
             let key = text(args, "attachment_id");
@@ -299,11 +400,14 @@ pub async fn execute(
                     .collect::<Vec<_>>(),
             )?);
         }
+        "background_output" => {
+            return observe(db, id, text(args, "task_id"), args, false).await;
+        }
         "background_read" | "background_stop" => {
             return Ok(job(
                 &mut db.lock().unwrap(),
                 &name.replace('_', "."),
-                &json!({"id":args["id"],"taskId":id}),
+                &json!({"id":if name=="background_stop"{&args["task_id"]}else{&args["id"]},"taskId":id}),
             )?
             .to_string());
         }
@@ -337,10 +441,13 @@ pub async fn execute(
             };
             #[cfg(unix)]
             cmd.process_group(0);
-            cmd.current_dir(cwd)
+            cmd.current_dir(&cwd)
                 .kill_on_drop(true)
                 .stdin(std::process::Stdio::null());
             if name == "background_start" {
+                if let Some(url) = args["preview_url"].as_str() {
+                    preview::check_available(url).await?;
+                }
                 let key = uid();
                 fs::create_dir_all(home().join("logs"))?;
                 let log = fs::File::create(home().join("logs").join(&key))?;
@@ -351,7 +458,7 @@ pub async fn execute(
                 let log = Arc::new(Mutex::new(log));
                 let stdout = tokio::spawn(capture(child.stdout.take().unwrap(), Some(log.clone())));
                 let stderr = tokio::spawn(capture(child.stderr.take().unwrap(), Some(log)));
-                let j = json!({"id":key,"taskId":id,"sessionId":id,"createdByRunId":run,"pid":child.id(),"command":args["command"],"state":"running","startedAt":now()});
+                let j = json!({"id":key,"task_id":key,"label":args["label"],"preview_url":args["preview_url"],"taskId":id,"sessionId":id,"createdByRunId":run,"pid":child.id(),"command":args["command"],"state":"running","startedAt":now()});
                 db.lock().unwrap().jobs.insert(key.clone(), j.clone());
                 let state = db.clone();
                 tokio::spawn(async move {
@@ -368,6 +475,17 @@ pub async fn execute(
                         j["exitCode"] = json!(status.ok().and_then(|v| v.code()));
                     }
                 });
+                if let Some(url)=args["preview_url"].as_str() && preview::enabled(){
+                    let db=db.clone();let id=id.to_owned();let url=url.to_owned();let dir=cwd.clone();
+                    tokio::spawn(async move{
+                        if preview::ready(&url).await.is_ok() && preview::enabled(){
+                            let _=preview::execute(&db,&id,&dir,"browser_debug",&json!({"url":url})).await;
+                        }
+                    });
+                }
+                if args["wait_until_exit"] == true {
+                    return observe(db, id, text(&j,"id"), args, true).await;
+                }
                 return Ok(j.to_string());
             }
             let mut child = cmd
@@ -392,6 +510,10 @@ pub async fn execute(
             ensure!(status.success(), "{output}");
             return Ok(output);
         }
+    }
+    if matches!(name,"write"|"edit") && registry.as_array().unwrap().iter().any(|t| t["function"]["name"] == "browser_debug")
+        && let Some(hint) = preview::saved_page(&cwd, text(args,"path")) {
+        return Ok(hint);
     }
     Ok("Done".to_owned())
 }
@@ -440,12 +562,24 @@ pub fn validate(name: &str, schema: &V, input: &V) -> Result<V> {
                 n >= property["minimum"].as_u64().unwrap_or(0)
                     && n <= property["maximum"].as_u64().unwrap_or(u64::MAX)
             }),
+            "object" => {
+                *value = validate(name, property, value)?;
+                true
+            }
+            "number" => value.is_number(),
             "boolean" => value.is_boolean(),
+            "array" if property["items"]["type"]=="object" => {
+                let items=value.as_array_mut().context("Expected action list")?;
+                ensure!((items.len() as u64)<=property["maxItems"].as_u64().unwrap_or(u64::MAX),"Too many actions");
+                for item in items{*item=validate(name,&property["items"],item)?;}
+                true
+            }
             "array" => value.as_array().is_some_and(|items| {
                 let n = items.len() as u64;
                 n >= property["minItems"].as_u64().unwrap_or(0)
                     && n <= property["maxItems"].as_u64().unwrap_or(u64::MAX)
-                    && items.iter().all(V::is_string)
+                    && items.iter().all(|item| item.is_string() && property["items"]["enum"]
+                        .as_array().is_none_or(|values| values.contains(item)))
             }),
             _ => false,
         };
