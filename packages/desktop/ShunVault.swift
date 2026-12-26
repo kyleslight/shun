@@ -233,24 +233,93 @@ private enum WebsiteLogin {
     }
 
     static func attribute(_ element:AXUIElement,_ key:String) -> CFTypeRef? {
-            var value: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element,key as CFString,&value) == .success else { return nil }
-            return value
-        }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element,key as CFString,&value) == .success else { return nil }
+        return value
+    }
 
-    static func existingWindow(_ chrome:NSRunningApplication, site:String) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
-        let app = AXUIElementCreateApplication(chrome.processIdentifier)
-        AXUIElementSetMessagingTimeout(app,1)
-        guard let windows = attribute(app,"AXWindows") as? [AXUIElement] else { return false }
-        for window in windows {
-            guard let document = attribute(window,"AXDocument") as? String,
-                  let url = URL(string:document), url.scheme == "https", url.host == site,
-                  (url.port ?? 443) == 443 else { continue }
-            if chrome.isHidden { chrome.unhide() }
-            return AXUIElementPerformAction(window,kAXRaiseAction as CFString) == .success
+    // Read only the top-level origin and field types. No form values or
+    // account data are needed to distinguish a login page from a callback.
+    static func webArea(_ window:AXUIElement, host:String) -> AXUIElement? {
+        var remaining = 100
+        func search(_ node:AXUIElement) -> AXUIElement? {
+            guard remaining > 0 else { return nil }
+            remaining -= 1
+            let role = attribute(node,"AXRole") as? String
+            if role == "AXWebArea" {
+                guard let url = attribute(node,"AXURL") as? URL, url.scheme == "https",
+                      url.host == host, (url.port ?? 443) == 443 else { return nil }
+                return node
+            }
+            if role == "AXToolbar" || role == "AXTabGroup" { return nil }
+            for child in attribute(node,"AXChildren") as? [AXUIElement] ?? [] {
+                if let found = search(child) { return found }
+            }
+            return nil
         }
-        return false
+        return search(window)
+    }
+
+    static func googleStage(_ app:AXUIElement) -> String? {
+        var windows = attribute(app,"AXWindows") as? [AXUIElement] ?? []
+        if let focused = attribute(app,"AXFocusedWindow"), CFGetTypeID(focused) == AXUIElementGetTypeID() {
+            windows.insert(focused as! AXUIElement,at:0)
+        }
+        for window in windows {
+            guard let page = webArea(window,host:"accounts.google.com") else { continue }
+            var remaining = 180
+            func field(_ node:AXUIElement) -> String? {
+                guard remaining > 0 else { return nil }
+                remaining -= 1
+                let role = attribute(node,"AXRole") as? String
+                if role == "AXWebArea" && !CFEqual(page,node) { return nil }
+                if role == "AXTextField" || role == "AXSecureTextField" {
+                    return role == "AXSecureTextField" || attribute(node,"AXSubrole") as? String == "AXSecureTextField" ? "google_password" : "google_input"
+                }
+                for child in attribute(node,"AXChildren") as? [AXUIElement] ?? [] {
+                    if let found = field(child) { return found }
+                }
+                return nil
+            }
+            return field(page) ?? "google_verification"
+        }
+        return nil
+    }
+
+    static var cancelled: Bool {
+        var channel = pollfd(fd:STDIN_FILENO,events:0,revents:0)
+        return poll(&channel,1,0) > 0 && channel.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0
+    }
+
+    static func close(_ chrome:NSRunningApplication,profile:URL) {
+        let pid = chrome.processIdentifier
+        guard ownsProfile(pid,profile:profile) else { return }
+        // SIGTERM gives Chrome its normal profile flush path even when
+        // Launch Services has not finished registering the background app.
+        guard Darwin.kill(pid,SIGTERM) == 0 else { return }
+        let end = Date().addingTimeInterval(15)
+        while Darwin.kill(pid,0) == 0 && Date() < end {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.2))
+        }
+        if ownsProfile(pid,profile:profile) { _ = Darwin.kill(pid,SIGKILL) }
+    }
+
+    // A lock-file PID alone is insufficient to identify our instance.
+    static func ownsProfile(_ pid:pid_t,profile:URL) -> Bool {
+        var mib:[Int32] = [CTL_KERN,KERN_PROCARGS2,pid]
+        var count = 0
+        guard sysctl(&mib,3,nil,&count,nil,0) == 0,count > 4,count <= 4*1024*1024 else { return false }
+        var data = [UInt8](repeating:0,count:count)
+        guard sysctl(&mib,3,&data,&count,nil,0) == 0 else { return false }
+        let argc = Int(data.withUnsafeBytes { $0.loadUnaligned(as:Int32.self) })
+        guard argc > 1,argc < 1024 else { return false }
+        let args = data.prefix(count).dropFirst(4).split(separator:0,maxSplits:argc+1).dropFirst().prefix(argc)
+        return args.contains { $0.elementsEqual(("--user-data-dir="+profile.path).utf8) }
+    }
+
+    static func siteWindow(_ app:AXUIElement, site:String) -> AXUIElement? {
+        let windows = attribute(app,"AXWindows") as? [AXUIElement] ?? []
+        return windows.first { webArea($0,host:site) != nil }
     }
 
     // Inspect only the target site's visible controls. Never enter an identity
@@ -264,33 +333,64 @@ private enum WebsiteLogin {
         }
         let login = ["sign in","log in","login","登录","登入","注册或登录","登录/注册"]
         let p = provider.lowercased()
-        let methods = ["continue with "+p, "sign in with "+p, "log in with "+p, "login with "+p,
+        let methods = ["continue with "+p, "continue with "+p+" account", "sign in with "+p+" account",
+                       "sign in / sign up with "+p, "sign in or sign up with "+p, "sign in via "+p,
+                       "continue via "+p, "sign in with "+p+" button", "sign in with "+p, "log in with "+p, "login with "+p,
                        "使用"+p+"登录", "使用 "+p+" 登录", "通过 "+p+" 登录",p+" 登录"]
         var opened = false
+        var sawProvider = false
+        var attempted = false
+        var pendingStep = "redirect_unconfirmed"
         let deadline = Date().addingTimeInterval(35)
         repeat {
             RunLoop.main.run(until:Date().addingTimeInterval(0.6))
-            guard let raw = attribute(app,"AXFocusedWindow"), CFGetTypeID(raw) == AXUIElementGetTypeID() else { continue }
-            let window = raw as! AXUIElement
-            var budget = 500
+            if cancelled { return "cancelled" }
+            if provider == "Google", let stage = googleStage(app) { return stage }
+            guard let window = siteWindow(app,site:site) else {
+                pendingStep = "outside_site"
+                continue
+            }
+            var challenge = false, signedIn = false
+            var googleButton: AXUIElement?
+            var budget = 900
             var entry:AXUIElement?, method:AXUIElement?
-            func walk(_ node:AXUIElement,_ inside:Bool,_ depth:Int) {
-                guard budget > 0, depth < 28, method == nil else { return }
+            var candidates:[AXUIElement] = []
+            func walk(_ node:AXUIElement,_ inside:Bool,_ depth:Int,_ parents:[AXUIElement] = []) {
+                guard budget > 0, depth < 28 else { return }
                 budget -= 1
                 let role = attribute(node,"AXRole") as? String ?? ""
                 var allowed = inside
                 if role == "AXWebArea" {
-                    guard !inside, let url = attribute(node,"AXURL") as? URL,
-                          url.scheme == "https",url.host == site,(url.port ?? 443) == 443 else { return }
+                    guard let url = attribute(node,"AXURL") as? URL, url.scheme == "https", (url.port ?? 443) == 443 else { return }
+                    if inside {
+                        if url.host == "challenges.cloudflare.com" { challenge = true }
+                        if provider == "Google", url.host == "accounts.google.com", url.path == "/gsi/button" {
+                            for child in attribute(node,"AXChildren") as? [AXUIElement] ?? [] {
+                                if attribute(child,"AXRole") as? String == "AXButton" { googleButton = child }
+                            }
+                        }
+                        return
+                    }
+                    guard url.host == site else { return }
                     allowed = true
                 }
-                if allowed && ["AXButton","AXLink","AXGroup","AXStaticText"].contains(role) {
-                    let labels = ["AXTitle","AXDescription"].compactMap { attribute(node,$0) as? String }
+                if allowed && ["AXButton","AXLink","AXGroup","AXStaticText","AXImage"].contains(role) {
+                    let keys = role == "AXStaticText" ? ["AXTitle","AXDescription","AXValue"] : ["AXTitle","AXDescription"]
+                    let labels = keys.compactMap { attribute(node,$0) as? String }
                         .map { $0.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() }
-                    if labels.contains(where:methods.contains) {
-                        var actions:CFArray?
-                        if AXUIElementCopyActionNames(node,&actions) == .success,
-                           (actions as? [String])?.contains("AXPress") == true { method = node }
+                    if labels.contains(where:["sign out","log out","logout","退出登录","登出"].contains) && ["AXButton","AXLink"].contains(role) { signedIn = true }
+                    if labels.contains(where:["verify you are human","verify you are human by completing the action below.","请验证您是真人"].contains) { challenge = true }
+                    if labels.contains(where:{ $0.contains(p) }) { sawProvider = true }
+                    if labels.contains(where:methods.contains) || (opened && labels.contains(p)) {
+                        if candidates.isEmpty { candidates = [node] + parents }
+                        for candidate in [node] + parents {
+                            var actions:CFArray?
+                            if AXUIElementCopyActionNames(candidate,&actions) == .success,
+                               (actions as? [String])?.contains("AXPress") == true {
+                                method = candidate
+                                break
+                            }
+                        }
                     } else if (role == "AXButton" || role == "AXLink"), labels.contains(where:login.contains), entry == nil {
                         entry = node
                     }
@@ -298,19 +398,34 @@ private enum WebsiteLogin {
                 if ["AXTextField","AXTextArea","AXSecureTextField","AXStaticText","AXImage","AXToolbar","AXTabGroup"].contains(role) { return }
                 let children = attribute(node,"AXChildren") as? [AXUIElement] ?? []
                 if allowed && opened {
-                    for child in children.reversed() { walk(child,allowed,depth+1) }
+                    for child in children.reversed() { walk(child,allowed,depth+1,allowed && role != "AXWebArea" ? [node] + parents.prefix(2) : []) }
                 } else {
-                    for child in children { walk(child,allowed,depth+1) }
+                    for child in children { walk(child,allowed,depth+1,allowed && role != "AXWebArea" ? [node] + parents.prefix(2) : []) }
                 }
             }
             walk(window,false,0)
-            if let method, AXUIElementPerformAction(method,kAXPressAction as CFString) == .success {
-                return "provider_selected"
+            if signedIn && entry == nil && candidates.isEmpty { return "account_controls" }
+            if attempted {
+                pendingStep = challenge ? "site_challenge" : (candidates.isEmpty ? "site_unverified" : "login_still_visible")
+                continue
             }
+            if googleButton != nil || !candidates.isEmpty {
+                attempted = true
+                // Chrome may acknowledge AXPress on a text leaf without
+                // dispatching a click. Use its containing control instead.
+                guard let target = googleButton ?? method ?? candidates.dropFirst().first,
+                      AXUIElementPerformAction(target,kAXPressAction as CFString) == .success else {
+                    return "press_unsupported"
+                }
+                continue
+            }
+            if challenge { pendingStep = "site_challenge" }
             if !opened, let entry, AXUIElementPerformAction(entry,kAXPressAction as CFString) == .success {
                 opened = true
             }
         } while Date() < deadline
+        if attempted || pendingStep == "site_challenge" { return pendingStep }
+        if sawProvider { return "provider_not_actionable" }
         return opened ? "method_unavailable" : "unconfirmed"
     }
 
@@ -324,6 +439,7 @@ private enum WebsiteLogin {
             return
         }
         guard providers.contains(provider) else { throw VaultError.unavailable }
+        signal(SIGPIPE,SIG_IGN)
         let changed = sites[host] != provider
         if changed {
             let title = tr("Use ","使用 ") + provider + tr(" for "," 登录 ") + host + "?"
@@ -341,7 +457,12 @@ private enum WebsiteLogin {
                 app.stopModal()
             }
             app.activate(ignoringOtherApps:true)
+            let cancellation = Timer(timeInterval:0.25,repeats:true) { _ in
+                if cancelled { app.abortModal() }
+            }
+            RunLoop.main.add(cancellation,forMode:.modalPanel)
             let result = alert.runModal()
+            cancellation.invalidate()
             if decision == nil { decision = result == .alertFirstButtonReturn }
             alert.window.orderOut(nil)
             guard decision == true else {
@@ -358,52 +479,64 @@ private enum WebsiteLogin {
               SecStaticCodeCheckValidity(code, [], requirement) == 0 else { throw VaultError.unavailable }
         let profile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Shun/Vault/Website Browser")
         try FileManager.default.createDirectory(at:profile,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
-        let browser = Process()
-        browser.executableURL = bundle.appendingPathComponent("Contents/MacOS/Google Chrome")
-        browser.arguments = ["--user-data-dir="+profile.path,"--no-first-run","--no-default-browser-check","--disable-sync","https://"+host+"/"]
-        browser.environment = ["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","TMPDIR":NSTemporaryDirectory()]
-        browser.standardInput = FileHandle.nullDevice
-        browser.standardOutput = FileHandle.nullDevice
-        browser.standardError = FileHandle.nullDevice
-        let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        app.activate(ignoringOtherApps:true)
         let lock = profile.appendingPathComponent("SingletonLock")
         func owner() -> NSRunningApplication? {
             guard let owner = try? FileManager.default.destinationOfSymbolicLink(atPath:lock.path),
                   let suffix = owner.split(separator:"-").last, let pid = Int32(suffix),
                   let chrome = NSRunningApplication(processIdentifier:pid),
                   chrome.bundleURL?.standardizedFileURL.path == bundle.standardizedFileURL.path,
-                  chrome.isFinishedLaunching else { return nil }
+                  ownsProfile(pid,profile:profile) else { return nil }
             return chrome
         }
-        if let chrome = owner(), existingWindow(chrome,site:host) {
-            if chrome.isHidden { chrome.unhide() }
-        } else {
-            try browser.run()
+        guard AXIsProcessTrusted() else {
+            sendEvent(["result":"unavailable"])
+            return
         }
-        // A second Chrome launch forwards the URL to the process owning this
-        // profile and exits. Activating Chrome by bundle ID can select a different user.
-        let deadline = Date().addingTimeInterval(12)
-        var foreground = false
-        var ownerPID:pid_t = 0
-        repeat {
-            RunLoop.main.run(until:Date().addingTimeInterval(0.25))
-            guard let chrome = owner() else { continue }
-            if chrome.isHidden { chrome.unhide() }
-            if #available(macOS 14.0, *) { app.yieldActivation(to:chrome) }
-            chrome.activate(options:[.activateAllWindows,.activateIgnoringOtherApps])
-            RunLoop.main.run(until:Date().addingTimeInterval(0.25))
-            ownerPID = chrome.processIdentifier
-            foreground = chrome.isActive
-        } while !foreground && Date() < deadline
-        guard foreground else {
+        // Only one short-lived session can own this profile, including
+        // across separate local services. Never forward a URL to another owner.
+        let fd = Darwin.open(profile.appendingPathComponent(".session").path,O_CREAT|O_RDWR|O_CLOEXEC,0o600)
+        guard fd >= 0 else { throw VaultError.unavailable }
+        defer { Darwin.close(fd) }
+        guard flock(fd,LOCK_EX|LOCK_NB) == 0, owner() == nil, !cancelled else {
             sendEvent(["result":"background"])
             return
         }
+        var active:NSRunningApplication?
+        var cleaned = false
+        defer {
+            if !cleaned, let target = active ?? owner() {
+                close(target,profile:profile)
+            }
+        }
+        do {
+            _ = NSApplication.shared
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            config.activates = false
+            config.hides = true
+            config.addsToRecentItems = false
+            config.arguments = ["--user-data-dir="+profile.path,"--no-first-run","--no-default-browser-check","--disable-sync","--disable-background-mode","https://"+host+"/"]
+            var failed = false
+            NSWorkspace.shared.openApplication(at:bundle,configuration:config) { application,_ in
+                DispatchQueue.main.async { failed = application == nil }
+            }
+            // The profile can acquire its lock before Launch Services finishes
+            // the callback. Keep ownership through cancellation during startup.
+            let limit = Date().addingTimeInterval(60)
+            repeat {
+                RunLoop.main.run(until:Date().addingTimeInterval(0.2))
+                active = owner()
+            } while active == nil && !failed && Date() < limit
+            guard !cancelled else { return }
+        }
+        guard let chrome = active else { throw VaultError.unavailable }
         if changed { sites[host] = provider; try save(sites) }
+        guard !cancelled else { return }
         sendEvent(["kind":"opened"])
-        let step = advance(ownerPID,site:host,provider:provider)
+        let step = advance(chrome.processIdentifier,site:host,provider:provider)
+        close(chrome,profile:profile)
+        cleaned = true
+        guard !cancelled else { return }
         sendEvent(["result":"launched","site":host,"provider":provider,"step":step])
     }
 }
@@ -419,7 +552,10 @@ private struct VaultChallenge {
         let binding = Data(("Shun Vault v1|" + service + "|" + kind + "|" + encoded).utf8)
         sendEvent(["action":action,"service":service,"kind":kind,"key":encoded,"purpose":purpose,"detail":detail,"options":options])
         DispatchQueue.global().async {
-            guard let line = readLine(), line.count <= 8192 else { exit(1) }
+            guard let line = readLine(), line.count <= 8192 else {
+                if kind == "website" { return }
+                exit(1)
+            }
             if line == "withdraw" { return }
             let standard = line.replacingOccurrences(of:"-",with:"+").replacingOccurrences(of:"_",with:"/")
             guard let bytes = Data(base64Encoded: standard + String(repeating:"=",count:(4-standard.count%4)%4)),

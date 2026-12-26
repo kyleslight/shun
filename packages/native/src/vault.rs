@@ -104,7 +104,7 @@ pub fn register_web(tools: &mut Vec<V>) {
     #[cfg(target_os="macos")]
     tools.push(json!({"type":"function","function":{
         "name":"vault_app_store_connect",
-        "description":"Use the paired phone for Apple sign-in or creating an App Store Connect iOS app record. For an explicitly requested new record, provide the exact approved app name, registered bundle ID, SKU and primary language. Keep this operation here even when delegating the build. Never request credentials or codes in chat. Wait for the result. Do not retry a cancellation.",
+        "description":"Use Vault on Mac or a paired phone for Apple sign-in or creating an App Store Connect iOS app record. For an explicitly requested new record, provide the exact approved app name, registered bundle ID, SKU and primary language. Keep this operation here even when delegating the build. Never request credentials or codes in chat. Wait for the result. Do not retry a cancellation.",
         "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["sign_in","create_app"]},"name":{"type":"string"},"bundleId":{"type":"string"},"sku":{"type":"string"},"language":{"type":"string"}},"required":["action"],"additionalProperties":false}
     }}));
 }
@@ -314,7 +314,9 @@ pub async fn website(args: &V) -> Result<String> {
     let mut child = tokio::process::Command::new(env::current_exe()?.with_file_name("ShunVault"))
         .arg("website")
         .env_clear()
-        .kill_on_drop(true)
+        // Closing stdin cancels the helper, which must outlive the caller
+        // briefly to shut down its dedicated browser and flush the profile.
+        .kill_on_drop(false)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -346,7 +348,9 @@ pub async fn website(args: &V) -> Result<String> {
             }
             "opened" => {
                 set_status("website_received");
-                pending = None;
+                if pending.take().is_some() {
+                    input.write_all(b"withdraw\n").await?;
+                }
                 continue
             }
             _ => {}
