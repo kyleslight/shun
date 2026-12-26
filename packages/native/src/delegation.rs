@@ -480,6 +480,7 @@ pub fn report_schema() -> V {
  "goal":{"type":"string","minLength":1,"maxLength":500},
  "status":{"type":"string","enum":["completed","partial","blocked"]},
  "summary":{"type":"string","description":"This is the chat message the person receives. In their language, name the project briefly and lead with what they can use now or what changed for them. Use one or two natural sentences. Include requested identifiers such as a build number. Put logs, paths, hashes, internal IDs and test counts only in evidence. Put unresolved issues and any decision needed in remaining.","minLength":1,"maxLength":800},
+ "files":{"type":"array","description":"Final files to send as attachments. Include each requested deliverable as an absolute local path. Exclude intermediate files.","items":{"type":"string","maxLength":4096},"maxItems":16},
  "evidence":lines,"remaining":lines,
  "completedRequirements":{"type":"array","items":{"type":"integer","minimum":0},"maxItems":8}
  },"required":["goal","status","summary","evidence","remaining","completedRequirements"],"additionalProperties":false}}})
@@ -521,6 +522,19 @@ fn validate_report(task: &V, a: &V) -> Result<V> {
     report["completedRequirements"] = json!(covered);
     Ok(report)
 }
+pub fn milestone(s: &mut State, id: &str, run: &str, a: &V) -> Result<String> {
+    let task = s.tasks.get(id).context("Unknown task")?.clone();
+    ensure!(task["parentTaskId"].is_string() && task["purpose"] != "background"
+        && s.active.get(id).is_some_and(|v| v.run == run), "Inactive delegated task");
+    let snap = s.snapshot(id, None)?;
+    let start = snap["turns"].as_array().and_then(|ts| ts.iter().find(|t| t["id"] == run))
+        .and_then(|t| t["startedAt"].as_u64()).unwrap_or_else(now);
+    if now().saturating_sub(start) < 45_000 || task["assistantReport"]["runId"] == run {
+        return Ok(json!({"queued":false,"continueWork":true}).to_string());
+    }
+    schedules::enqueue(s, &task, id, &json!({"key":format!("milestone-{run}"),"text":a["text"]}))
+}
+
 pub fn record(s: &mut State, id: &str, run: &str, a: &V) -> Result<String> {
     let mut task = s.tasks.get(id).context("Unknown task")?.clone();
     ensure!(
@@ -530,6 +544,11 @@ pub fn record(s: &mut State, id: &str, run: &str, a: &V) -> Result<String> {
         "Inactive delegated task"
     );
     let report = validate_report(&task, a)?;
+    for file in report["files"].as_array().into_iter().flatten() {
+        let name = file.as_str().context("Invalid attachment")?;
+        let path = std::path::Path::new(name);
+        ensure!(path.is_absolute() && path.is_file() && !name.contains(['\n','\r','`']), "Missing or invalid attachment");
+    }
     task["assistantReport"] = json!({"runId":run,"reportedAt":now(),"report":report});
     metadata(s, &task)?;
     Ok(json!({"recorded":true,"delivery":"after_run","independentlyVerified":false}).to_string())
@@ -544,7 +563,17 @@ fn format_report(a: &V) -> String {
             message.push_str(item);
         }
     }
+    for file in a["files"].as_array().into_iter().flatten().filter_map(V::as_str) {
+        if !message.contains(file) {
+            message.push_str(&format!("\n\n`{file}`"));
+        }
+    }
     message
+}
+
+#[test]
+fn send_files_separately_from_the_summary() {
+    assert_eq!(format_report(&json!({"summary":"写好了。","files":["/tmp/文章.docx"]})), "写好了。\n\n`/tmp/文章.docx`");
 }
 
 #[test]
@@ -586,7 +615,7 @@ pub const FIRST_REPLY: &str = r#"
 Choose by the requested outcome. Use the current user's language for replies and progress. A translation target applies only to that translation. Write like a person in chat: lead with the point in short natural paragraphs. For ordinary questions and follow-ups, answer in one or two short paragraphs of connected prose. Even when there are several reasons, weave them into sentences. Skip headings, bold labels, bullet points, numbered lists, recap and boilerplate. Reserve lists for genuinely complex answers that would be difficult to follow in prose or when explicitly requested. Do not put tables in chat. Keep detailed structured material in the linked task or deliverable. Preserve important numbers, qualifications and source links.
 1. Direct answer. Answer simple, settled questions immediately. Reuse earlier evidence only when it directly settles the follow-up. A prior answer or a user correction alone is not verification. Lead with the useful answer immediately, without a preamble or external call when context suffices. If any material point needs verification, use the quick check below instead.
 2. Quick check. Handle current weather, spot prices, recent news or a person's latest public comments here. Also use this for follow-ups asking you to infer a new cause, attribute responsibility or distinguish competing accounts from incomplete reports. Start immediately with ONE short conversational sentence naming the specific distinction or fact you will check. Keep it brief (roughly 5–10 words or 10–20 Chinese characters). Say only what you will check. Treat premises, past answers and remembered status as unverified, even on follow-ups. Never announce or imply an outcome, correct the user, or repeat an allegation as fact before checking. For example, say “我查一下最新的研究进展。” Keep progress labels equally neutral. Then call the relevant tool in that same response. After checking, send a separate short answer distinguishing claims from established findings. Check identity, location, date range and units as relevant. For live data prefer reading a known public first-party data endpoint directly over searching for pages about it. Use the current date supplied in context. Batch independent lookups. Answer concisely as soon as reliable evidence settles the question. Skip optional research. Keep checking material gaps.
-3. Task or extensive investigation. Say what you will hand off before the first call. Delegate the whole job immediately, including initial investigation, project diagnosis and verification. Continue related work with its original attachments. After acceptance identify the responsible task by its actual title or goal and say what it is doing. Never claim a handoff before acceptance.
+3. Task or extensive investigation. Say what you will hand off before the first call. Delegate the whole job immediately, including initial investigation, project diagnosis and verification. Continue related work with its original attachments. After acceptance name the task briefly. For file creation ask the task to send the finished file as an attachment. Do not promise a save location or request a desktop copy unless the user asks. Never claim a handoff before acceptance.
 After the opening, continue actions silently until you have a useful answer. Do not narrate failed attempts, empty searches, retries or changes of approach. Try viable alternatives. Only when a material gap remains after reasonable attempts, explain the missing outcome and its impact in the final answer. State any input needed to proceed. Never imply verification or completion without evidence. Use progressLabel only for what is actively being checked."#;
 
 // Bind reminders to stable call boundaries so later turns reuse the same prefix.

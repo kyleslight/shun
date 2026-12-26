@@ -610,6 +610,7 @@ pub(crate) fn details(a: &V) -> (&str, &str, &str, String) {
         "topic_update" => ("change", "Updated topic", "更新话题"),
         "history_read_result" => ("inspection", "Read original result", "读取原始结果"),
         "history_search" => ("inspection", "Searched conversation", "检索对话"),
+        "assistant_task_progress" => ("inspection", "Share progress", "同步进展"),
         "assistant_task_report" => ("inspection", "Report result", "提交结果"),
         "assistant_task_start" => ("inspection", "Start task", "委派任务"),
         "assistant_task_continue" => ("inspection", "Continue task", "继续任务"),
@@ -809,10 +810,77 @@ fn chat_reaction_keeps_prose_and_hides_uncommitted_text() {
     assert!(!m["blocks"].to_string().contains("🙏"));
 }
 
+fn is_document(path: &str) -> bool {
+    let target = Path::new(path);
+    target.is_absolute() && !path.starts_with("//") && matches!(target.extension().unwrap_or_default().to_ascii_lowercase().to_str(),
+        Some("pptx"|"ppt"|"key"|"docx"|"doc"|"xlsx"|"xls"|"pdf"|"csv"|"pages"|"numbers"|"zip"|"txt"|"md"|"rtf"|"png"|"jpg"|"jpeg"|"mp4"|"mov"|"m4v"|"webm"|"webp"|"wav"|"mp3"|"m4a"|"flac"|"aac"|"ogg"))
+}
+
+// Older reports often used bare paths followed immediately by Chinese punctuation.
+pub(crate) fn document_markup(src: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !src.contains('/') { return Cow::Borrowed(src); }
+    let mut out = String::new();
+    let mut cursor = 0;
+    let mut literal = false;
+    for (event, range) in Parser::new(src).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => literal = true,
+            Event::End(_) => literal = false,
+            Event::Text(_) if !literal => {
+                for (offset, _) in src[range.clone()].match_indices('/') {
+                    let begin = range.start + offset;
+                    let rest = &src[begin..range.end];
+                    if begin < cursor || !["/Users/", "/Volumes/", "/home/", "/tmp/"].iter().any(|p| rest.starts_with(p))
+                        || src[..begin].ends_with("://")
+                        || src[..begin].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '/'|'_'|'.'|'-')) { continue }
+                    let candidate = rest.split(['，','。','；','、','（','）','\n','`','”','」','》','<','>','"']).next().unwrap_or("");
+                    let end = candidate.char_indices().filter(|(_, c)| c.is_whitespace() || matches!(c, ','|';'|'!'|'?'|')'|']'|'.'))
+                        .map(|(i,_)| i).chain(std::iter::once(candidate.len()))
+                        .find(|&i| is_document(&candidate[..i]));
+                    if let Some(len) = end {
+                        out.push_str(&src[cursor..begin]);
+                        out.push('`');
+                        out.push_str(&candidate[..len]);
+                        out.push('`');
+                        cursor = begin + len;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if cursor == 0 { return Cow::Borrowed(src); }
+    out.push_str(&src[cursor..]);
+    Cow::Owned(out)
+}
+
+pub(crate) fn reported_documents(src: &str) -> Vec<String> {
+    let mut files = vec![];
+    delivery_text(src, &mut files, false);
+    files
+}
+
+#[test]
+fn plain_document_paths_survive_chinese_size_annotations() {
+    let src = "已生成：/Users/me/Desktop/出师表.docx（39,110 字节）。";
+    let turn = json!({"role":"assistant","backgroundUpdate":{"taskId":"child","text":src}});
+    let view = desktop_message(&turn,"chat",&V::Null,true);
+    assert_eq!(view["documents"],json!(["/Users/me/Desktop/出师表.docx"]));
+    assert!(!view["blocks"].to_string().contains("/Users/"));
+    assert_eq!(reported_documents(src), ["/Users/me/Desktop/出师表.docx"]);
+    assert_eq!(document_markup(src), "已生成：`/Users/me/Desktop/出师表.docx`（39,110 字节）。");
+    assert_eq!(reported_documents("文件 /Users/me/季度 报告.DOCX。"), ["/Users/me/季度 报告.DOCX"]);
+    assert!(reported_documents("https://example.com/Users/me/a.docx\n\n```\n/Users/me/a.docx\n```").is_empty());
+}
+
 // Project file handoffs separately without changing the stored message or copy source.
 fn delivery_text<'a>(src: &'a str, files: &mut Vec<String>, compact: bool) -> std::borrow::Cow<'a, str> {
     use std::borrow::Cow;
     if !src.contains('/') { return Cow::Borrowed(src); }
+    let markup = document_markup(src);
+    let original = src;
+    let src = markup.as_ref();
     let mut cleaned = String::new();
     let mut start = 0;
     for (event, range) in Parser::new(src).into_offset_iter() {
@@ -822,9 +890,7 @@ fn delivery_text<'a>(src: &'a str, files: &mut Vec<String>, compact: bool) -> st
             _ => continue,
         };
         let path = value.strip_prefix("file://").unwrap_or(&value);
-        let target = Path::new(path);
-        if !target.is_absolute() || !matches!(target.extension().unwrap_or_default().to_ascii_lowercase().to_str(),
-            Some("pptx"|"ppt"|"key"|"docx"|"doc"|"xlsx"|"xls"|"pdf"|"csv"|"pages"|"numbers"|"zip"|"txt"|"md"|"rtf"|"png"|"jpg"|"jpeg"|"mp4"|"mov")) {
+        if !is_document(path) {
             continue;
         }
         if !files.iter().any(|p| p == path) { files.push(path.to_owned()); }
@@ -833,9 +899,9 @@ fn delivery_text<'a>(src: &'a str, files: &mut Vec<String>, compact: bool) -> st
             start = range.end;
         }
     }
-    if start == 0 { return Cow::Borrowed(src); }
+    if start == 0 { return Cow::Borrowed(original); }
     cleaned.push_str(&src[start..]);
-    Cow::Owned(cleaned.replace("，文件可直接打开检查：。","。").replace("文件路径：。","").replace("：。","。")
+    Cow::Owned(cleaned.replace("：（","（").replace("，文件可直接打开检查：。","。").replace("文件路径：。","").replace("：。","。")
         .trim().trim_end_matches(['：', ':']).to_string())
 }
 

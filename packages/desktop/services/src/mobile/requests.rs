@@ -173,7 +173,7 @@ fn page(v: &V, p: &V, base: u64) -> V {
     {
         let mut item = keep(t, "id role startedAt completedAt error backgroundUpdate requestSent openingReady");
         if let Some(body) = t["backgroundUpdate"]["text"].as_str() {
-            item["backgroundUpdate"]["text"] = json!(crate::display::chat_update(body));
+            item["backgroundUpdate"]["text"] = json!(display::document_markup(&display::chat_update(body)));
         }
         if t["error"] == true {
             item["role"] = json!("error")

@@ -1364,6 +1364,7 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
         let path = std::path::PathBuf::from(file);
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
+        let ext = if matches!(ext.as_str(), "DOCX" | "DOC") { "Word".to_owned() } else { ext };
         let tint = match ext.as_str() {
             "PPTX" | "PPT" => 0xd85431, "PDF" => 0xd74348, "XLSX" | "XLS" => 0x198756, _ => 0x3975cb,
         };
@@ -1382,7 +1383,10 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
     let targets = turn["taskCards"].as_array().into_iter().flatten()
         .filter_map(Value::as_str)
         .filter(|id| turn["updateTask"] != *id)
-        .chain(turn["updateTask"].as_str()).collect::<Vec<_>>();
+        .chain(turn["updateTask"].as_str())
+        .filter(|id| !chat || !state.turns.get(index + 1).is_some_and(|next| {
+            next["updateTask"] == *id || next["taskCards"].as_array().is_some_and(|cards| cards.iter().any(|card| card == *id))
+        })).collect::<Vec<_>>();
     for (n, id) in targets.iter().enumerate() {
         let owner = msg.view.clone();
         let target = id.to_string();

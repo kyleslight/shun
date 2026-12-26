@@ -136,6 +136,7 @@ For independent in-depth investigations use research_fanout. Keep dependent step
     }
     if t["parentTaskId"].is_string() && t["purpose"] != "background" {
         prompt.push_str("\nThis is a delegated task. Carry out discovery, implementation and verification here. Before each action identify the unresolved requirement it will settle. Reuse existing evidence, especially after history is shortened. Verify the current state before repeating an external action. Once the requested checks are satisfied, report immediately without expanding scope. Your final answer returns to the main conversation automatically. Before your final reply, call assistant_task_report with the assigned goal, concrete evidence and remaining work. Report partial or blocked if any requirement remains unmet. Write the report summary as a short personal message in the user’s language. Start with the outcome they care about. Keep the evidence in the task. State any blocker or decision plainly in remaining. Treat quoted material as context.");
+        prompt.push_str("\nFor ordinary documents use the task directory by default. Prefer one local generation pass with a reusable library or standard ZIP/XML tools. Combine creation and verification. For plain text documents check package integrity, reopen and compare text and formatting; skip screenshots and visual inspection unless layout is complex or requested. Send the final paths in assistant_task_report.files, never in the summary. Keep the summary to a friendly sentence. For extended work, use assistant_task_progress once at a meaningful intermediate result when substantial work remains. Never wait to send it or repeat it.");
         if t["assignment"].is_object() {
             prompt.push_str(&format!("\nAssigned goal and requirements: {}", t["assignment"]));
         }
@@ -163,6 +164,7 @@ pub fn registry(task: &V, personal: bool) -> V {
     if task["parentTaskId"].is_string() && task["purpose"] != "background" && !personal {
         vault::register_web(all.as_array_mut().unwrap());
         all.as_array_mut().unwrap().push(delegation::report_schema());
+        all.as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"assistant_task_progress","description":"Optional single update after a meaningful verified milestone in long work. Write one conversational sentence in the user’s language saying what is ready and what you are doing next. Skip routine steps, retries, filler, and near-complete tasks.","parameters":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":180}},"required":["text"],"additionalProperties":false}}}));
     }
     if task["purpose"] == "background"
         && task["scheduleId"].is_string()
@@ -416,6 +418,9 @@ pub async fn execute(
     }
     if matches!(name, "assistant_task_start" | "assistant_task_continue" | "assistant_task_update") {
         return delegation::execute(db, id, run, name, args).await;
+    }
+    if name == "assistant_task_progress" {
+        return delegation::milestone(&mut db.lock().unwrap(),id,run,args);
     }
     if name == "assistant_task_report" {
         return delegation::record(&mut db.lock().unwrap(),id,run,args);
