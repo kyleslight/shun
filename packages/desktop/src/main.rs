@@ -1179,6 +1179,9 @@ impl Render for Desktop {
                 "browse" => self.ui.project["files"] == true,
                 _ => false,
             };
+        if !workbench_open || !w.is_window_active() {
+            self.workbench.release();
+        }
         let plugin_width = if workbench_open {
             self.workbench_width(f32::from(w.viewport_size().width))
         } else {
@@ -1344,6 +1347,7 @@ impl Render for Desktop {
             .on_action(cx.listener(|s, _: &Submit, w, cx| s.send(w, cx)))
             .on_action(cx.listener(|s, _: &QueueMessage, w, cx| s.send_message(true, w, cx)))
             .on_action(cx.listener(|s, _: &Escape, w, cx| if !s.dismiss_slash(cx){s.close_panel(w, cx)}))
+            .when(workbench_open, |d| d.child(self.divider_events(cx)))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, w, cx| {
                 if e.dragging() && s.prefs.slider.is_some(){s.update_temperature(e.position.x,cx)}
                 if let Some(t) = &mut s.terminal
@@ -1352,14 +1356,6 @@ impl Render for Desktop {
                 {
                     t.height = (height + y - f32::from(e.position.y))
                         .clamp(180., (f32::from(w.viewport_size().height) - 96.).max(180.));
-                    cx.notify()
-                }
-                if s.workbench.panel_drag.is_some() && e.dragging() {
-                    s.drag_workbench(f32::from(e.position.x), f32::from(w.viewport_size().width));
-                    cx.notify()
-                }
-                if s.workbench.tree_drag.is_some() && e.dragging() {
-                    s.workbench.drag_tree(f32::from(e.position.x));
                     cx.notify()
                 }
                 if let Some(offset) = s.ui.resizing
@@ -1375,11 +1371,6 @@ impl Render for Desktop {
                 cx.listener(|s, _, _, cx| {
                     if s.prefs.slider.take().is_some(){
                         s.panel_request(json!({"op":"preferences","text":"set","target":{"key":"temperature","value":s.prefs.values["temperature"]}}),cx);
-                    }
-                    let panel_drag = s.workbench.panel_drag.take();
-                    let tree_drag = s.workbench.tree_drag.take();
-                    if panel_drag.is_some() || tree_drag.is_some() {
-                        cx.notify()
                     }
                     if s.ui.resizing.take().is_some() {
                         motion::save_width(s.ui.width);
@@ -1407,9 +1398,9 @@ impl Render for Desktop {
             } else {
                 stage
             })
-            .when(workbench_open,|d|d.child(self.workbench_panel(plugin_width,w,cx))).when(plugin_width > 0. && !workbench_open, |d| d.child(self.plugin_toolbar(plugin_width,cx)))
+            .when(workbench_open,|d|d.child(self.workbench_panel(plugin_width,cx))).when(plugin_width > 0. && !workbench_open, |d| d.child(self.plugin_toolbar(plugin_width,cx)))
             .when(self.has_rail(), |d| d.child(self.project_rail(cx)))
-            .when(workbench_open, |d| d.child(self.workbench_divider(plugin_width, w, cx)))
+            .when(workbench_open, |d| d.child(self.workbench_divider(plugin_width, cx)))
             .when(self.sidebar && self.ui.transition.is_none(), |d| d.child(self.divider(w,cx)))
             .when(self.ui.panel == "settings", |d| d.child(self.settings(cx)))
             .when(

@@ -627,7 +627,7 @@ impl Desktop {
         for &(value, name) in choices {
             bar=bar.child(row(value).flex_1().min_w_0().justify_center().h(px(30.)).text_size(px(11.)).when(self.prefs.values[key]==value,|d|d.bg(crate::theme::color(0x353535)).text_color(crate::theme::color(0xeeeeee))).child(theme::label(name)).on_click(cx.listener(move|s,_,_,cx|s.panel_request(json!({"op":"preferences","text":"set","target":{"key":key,"value":value}}),cx))));
         }
-        setting_line(title).child(bar)
+        setting_line(title).child(bar.id(key))
     }
     fn edit_values(
         &mut self,

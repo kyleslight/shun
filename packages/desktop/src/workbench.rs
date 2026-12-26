@@ -2,6 +2,54 @@ mod syntax;
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
+#[derive(Clone, Copy)]
+enum Divider {
+    Panel,
+    Tree { panel: f32 },
+}
+
+#[derive(Clone, Copy)]
+struct DividerDrag {
+    divider: Divider,
+    start_x: f32,
+    width: f32,
+    moved: bool,
+}
+
+impl Workbench {
+    fn press(&mut self, divider: Divider, x: f32, width: f32) {
+        self.drag = Some(DividerDrag {
+            divider,
+            start_x: x,
+            width,
+            moved: false,
+        });
+    }
+
+    pub fn release(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
+
+    pub fn move_divider(&mut self, x: f32, max_panel: f32) -> bool {
+        let Some(drag) = &mut self.drag else {
+            return false;
+        };
+        let delta = x - drag.start_x;
+        if !drag.moved && delta.abs() < 1. {
+            return false;
+        }
+        drag.moved = true;
+        match drag.divider {
+            Divider::Panel => self.panel_width = Some((drag.width - delta).clamp(320., max_panel)),
+            Divider::Tree { panel } => {
+                self.tree_width = Some(drag.width + delta);
+                self.tree_width = Some(self.width(panel));
+            }
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 pub struct Workbench {
     generation: u64,
@@ -25,14 +73,9 @@ pub struct Workbench {
     error: String,
     image: Option<Arc<RenderImage>>,
     highlights: syntax::Highlights,
-    panel_hover: bool,
-    panel_motion: motion::Hover,
-    tree_hover: bool,
-    tree_motion: motion::Hover,
     panel_width: Option<f32>,
-    pub panel_drag: Option<f32>,
     tree_width: Option<f32>,
-    pub tree_drag: Option<(f32, f32)>,
+    drag: Option<DividerDrag>,
     confirm: Option<Value>,
     busy: bool,
 }
@@ -285,42 +328,80 @@ impl Desktop {
             .unwrap_or((screen * 0.38).min(720.))
             .clamp(320., self.max_workbench_width(screen))
     }
-    pub fn drag_workbench(&mut self, x: f32, screen: f32) {
-        if let Some(anchor) = self.workbench.panel_drag {
-            self.workbench.panel_width =
-                Some((anchor - x).clamp(320., self.max_workbench_width(screen)));
-        }
-    }
-    pub fn workbench_divider(
-        &mut self,
-        width: f32,
-        window: &mut Window,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let w = &mut self.workbench;
-        let t = w
-            .panel_motion
-            .sample(w.panel_hover || w.panel_drag.is_some(), window);
-        chrome::resize_handle("workbench-split", t)
-            .on_hover(cx.listener(|s, hover: &bool, _, cx| {
-                s.workbench.panel_hover = *hover;
+    // The handles occlude the root hitbox. Capture before child handlers so that
+    // releasing over a handle or a preview always ends the gesture.
+    pub fn divider_events(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let release = cx.listener(|s, _: &(), _, cx| {
+            if s.workbench.release() {
                 cx.notify()
-            }))
+            }
+        });
+        let movement = cx.listener(|s, e: &MouseMoveEvent, w, cx| {
+            if s.workbench.drag.is_none() {
+                return;
+            }
+            let changed = if e.dragging() && w.is_window_active() {
+                let max = s.max_workbench_width(f32::from(w.viewport_size().width));
+                s.workbench.move_divider(f32::from(e.position.x), max)
+            } else {
+                s.workbench.release()
+            };
+            if changed {
+                cx.notify()
+            }
+        });
+        let release = std::rc::Rc::new(release);
+        canvas(
+            |_, _, _| (),
+            move |_, _, w, _| {
+                let reset = release.clone();
+                w.on_mouse_event(move |e: &MouseDownEvent, phase, w, cx| {
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                        reset(&(), w, cx);
+                    }
+                });
+                w.on_mouse_event(move |e: &MouseUpEvent, phase, w, cx| {
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                        release(&(), w, cx);
+                    }
+                });
+                w.on_mouse_event(move |e: &MouseMoveEvent, phase, w, cx| {
+                    if phase == DispatchPhase::Capture {
+                        movement(e, w, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub fn workbench_divider(&self, width: f32, cx: &Context<Self>) -> Stateful<Div> {
+        let active = matches!(
+            self.workbench.drag,
+            Some(DividerDrag {
+                divider: Divider::Panel,
+                moved: true,
+                ..
+            })
+        );
+        chrome::resize_handle("workbench-split", if active { 1. } else { 0. })
             .right(px(width + self.rail_width() - chrome::DIVIDER_HALF))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     if e.click_count == 2 {
                         s.workbench.panel_width = None;
-                        s.workbench.panel_drag = None;
+                        s.workbench.release();
                     } else {
-                        s.workbench.panel_drag = Some(width + f32::from(e.position.x));
+                        s.workbench
+                            .press(Divider::Panel, f32::from(e.position.x), width);
                     }
                     cx.notify()
                 }),
             )
     }
-    pub fn workbench_panel(&mut self, width: f32, window: &mut Window, cx: &Context<Self>) -> Div {
+    pub fn workbench_panel(&mut self, width: f32, cx: &Context<Self>) -> Div {
         let w = &self.workbench;
         let files = self.ui.panel == "browse";
         let name = self
@@ -588,7 +669,7 @@ impl Desktop {
             )
         }
         panel.child(if files {
-            self.files_panel(width, name, window, cx)
+            self.files_panel(width, name, cx)
         } else {
             self.git_panel(width, snapshot, cx)
         })
@@ -617,17 +698,15 @@ impl Desktop {
                     .on_click(cx.listener(move |s, _, _, cx| s.panel(key, cx))),
             )
     }
-    fn files_panel(
-        &mut self,
-        width: f32,
-        name: String,
-        window: &mut Window,
-        cx: &Context<Self>,
-    ) -> Div {
-        let w = &mut self.workbench;
-        let t = w
-            .tree_motion
-            .sample(w.tree_hover || w.tree_drag.is_some(), window);
+    fn files_panel(&mut self, width: f32, name: String, cx: &Context<Self>) -> Div {
+        let active = matches!(
+            self.workbench.drag,
+            Some(DividerDrag {
+                divider: Divider::Tree { .. },
+                moved: true,
+                ..
+            })
+        );
         let w = &self.workbench;
         let mut body = div().flex().flex_1().min_h_0();
         let toggle = chrome::button("tree-toggle", 22.)
@@ -737,21 +816,20 @@ impl Desktop {
         let with_split = |body: Div| {
             body.when(!w.collapsed, |body| {
                 body.child(
-                    chrome::resize_handle("files-split", t)
-                        .on_hover(cx.listener(|s, hover: &bool, _, cx| {
-                            s.workbench.tree_hover = *hover;
-                            cx.notify()
-                        }))
+                    chrome::resize_handle("files-split", if active { 1. } else { 0. })
                         .left(px(tree_width - chrome::DIVIDER_HALF))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                                 if e.click_count == 2 {
                                     s.workbench.tree_width = None;
-                                    s.workbench.tree_drag = None;
+                                    s.workbench.release();
                                 } else {
-                                    s.workbench.tree_drag =
-                                        Some((tree_width - f32::from(e.position.x), width));
+                                    s.workbench.press(
+                                        Divider::Tree { panel: width },
+                                        f32::from(e.position.x),
+                                        tree_width,
+                                    );
                                 }
                                 cx.notify()
                             }),
@@ -1140,13 +1218,6 @@ impl Workbench {
             .clamp(120., (panel - 170.).max(120.))
     }
 
-    pub fn drag_tree(&mut self, x: f32) {
-        if let Some((offset, panel)) = self.tree_drag {
-            self.tree_width = Some(x + offset);
-            self.tree_width = Some(self.width(panel));
-        }
-    }
-
     fn tree<'a>(&'a self, path: &str, depth: usize, out: &mut Vec<(&'a Value, usize)>) {
         if depth > 20 {
             return;
@@ -1302,14 +1373,28 @@ fn prepare_preview(root: &std::path::Path, data: &mut Value) -> Option<Arc<Rende
 mod tests {
     use super::{Engine, STANDARD, Workbench, json, prepare_preview};
     #[test]
+    fn only_the_pressed_divider_moves_until_release() {
+        let mut w = Workbench::default();
+        w.press(super::Divider::Panel, 400., 550.);
+        assert!(!w.move_divider(400., 900.));
+        assert!(w.move_divider(450., 900.));
+        w.press(super::Divider::Tree { panel: 500. }, 650., 200.);
+        assert!(w.move_divider(690., 900.));
+        assert!(w.release());
+        assert!(!w.move_divider(800., 900.));
+        assert_eq!(w.panel_width, Some(500.));
+        assert_eq!(w.tree_width, Some(240.));
+    }
+
+    #[test]
     fn tree_resizing_leaves_room_for_the_file() {
         let mut w = Workbench::default();
         assert!(w.width(548.) > 230.);
-        w.tree_drag = Some((-500., 548.));
-        w.drag_tree(804.);
+        w.press(super::Divider::Tree { panel: 548. }, 700., 200.);
+        w.move_divider(804., 900.);
         assert_eq!(w.width(548.), 304.);
         assert_eq!(w.width(320.), 150.);
-        w.drag_tree(0.);
+        w.move_divider(0., 900.);
         assert_eq!(w.width(548.), 120.);
     }
     #[test]
