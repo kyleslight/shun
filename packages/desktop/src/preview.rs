@@ -5,6 +5,7 @@ pub struct Preview {
     path: PathBuf,
     vector: Option<ImageSource>,
     drawing: Option<Arc<str>>,
+    alternate: Option<PathBuf>,
     natural: (f32, f32),
     backdrop: Option<Arc<RenderImage>>,
     zoom: f32,
@@ -13,9 +14,10 @@ pub struct Preview {
     opened: Instant,
 }
 impl Desktop {
-    pub fn open_vector(&mut self, source: ImageSource, path: PathBuf, xml: Option<String>) {
+    pub fn open_vector(&mut self, source: ImageSource, path: PathBuf, xml: Option<String>, alternate: Option<PathBuf>) {
         self.preview = Some(Preview {
             path,
+            alternate,
             drawing: xml.map(Arc::from),
             vector: Some(source),
             natural: (1024., 1024.),
@@ -32,6 +34,7 @@ impl Desktop {
             path: path.clone(),
             vector: None,
             drawing: None,
+            alternate: None,
             natural: (0., 0.),
             backdrop: None,
             zoom: 1.,
@@ -207,13 +210,14 @@ impl Preview {
                         ),
                 )
             })
-            .child({
-                let path = self.path.clone();
+            .children(std::iter::once(self.path.clone()).chain(self.alternate.clone()).enumerate().map(|(i, path)| {
                 let drawing = self.drawing.clone();
-                div().id("download-image").absolute().top(px(14.)).right(px(54.))
-                    .size(px(32.)).rounded(px(10.)).flex().items_center().justify_center()
+                let paired = self.alternate.is_some();
+                div().id(("download-image", i)).absolute().top(px(14.)).right(px(54. + 78. * i as f32))
+                    .h(px(32.)).w(px(if paired { 70. } else { 32. })).rounded(px(10.)).flex().items_center().justify_center()
                     .bg(rgba(0x00000059)).cursor_pointer().hover(|d| d.bg(rgba(0xffffff26)))
                     .child(icon!("download", 16.).text_color(rgb(0xf3f3f3)))
+                    .when(paired, |d| d.gap(px(6.)).text_color(rgb(0xf3f3f3)).text_size(px(12.)).child(if i == 0 { "SVG" } else { "PNG" }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, window, cx| {
                         match save_image(&path, drawing.as_deref()) {
@@ -223,7 +227,7 @@ impl Preview {
                             }
                         }
                     })
-            })
+            }))
             .child(
                 div()
                     .absolute()

@@ -928,7 +928,7 @@ fn delivery_text<'a>(src: &'a str, files: &mut Vec<String>, compact: bool) -> st
     for (event, range) in Parser::new(src).into_offset_iter() {
         let value = match event {
             Event::Code(value) => value,
-            Event::Start(Tag::Link { dest_url, .. }) => dest_url,
+            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => dest_url,
             _ => continue,
         };
         let path = value.strip_prefix("file://").unwrap_or(&value);

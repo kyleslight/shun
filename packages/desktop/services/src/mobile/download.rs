@@ -13,10 +13,37 @@ pub(super) async fn read(request: &V, chunk: bool) -> Result<V> {
         .context("Unknown task")?;
     let task = task.clone();
     let input = request.clone();
-    tokio::task::spawn_blocking(move || task_transfer(&task, &input, chunk)).await?
+    let path = Path::new(text(request, "path"));
+    let desktop = std::env::home_dir().map(|home| home.join("Desktop"));
+    let direct = if desktop.is_some() && path.parent() == desktop.as_deref()
+        && task["assistantReport"]["report"]["status"] != "completed"
+    {
+        let snapshot = call("task.snapshot", json!({"taskId":task["id"]})).await?;
+        delivery_window(&snapshot, text(request, "path"))
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || task_transfer(&task, &input, chunk, direct)).await?
 }
 
-fn task_transfer(task: &V, input: &V, chunk: bool) -> Result<V> {
+// A direct chat reply has no delegated report. Scope each output to the exact
+// file and the completed turn that delivered it, never the lifetime of the chat.
+fn delivery_window(snapshot: &V, path: &str) -> Option<(u64, u64)> {
+    rows(&snapshot["turns"]).rev().find_map(|turn| {
+        if turn["role"] != "assistant" || turn["error"] == true || !turn["backgroundUpdate"].is_null() {
+            return None;
+        }
+        let start = turn["startedAt"].as_u64()?;
+        let end = turn["completedAt"].as_u64()?;
+        let body = rows(&turn["timeline"]).rev().find(|e| e["type"] == "text")
+            .map(|e| text(e, "text")).unwrap_or_else(|| text(turn, "content"));
+        (body.contains(path) && display::reported_documents(body).iter().any(|f| f == path))
+            .then_some((start, end))
+    })
+
+}
+
+fn task_transfer(task: &V, input: &V, chunk: bool, direct: Option<(u64, u64)>) -> Result<V> {
     let root = crate::task_directory(text(task, "id"), text(task, "workspace"));
     let path = Path::new(text(input, "path"));
     if path.is_absolute() && !path.starts_with(&root) {
@@ -27,16 +54,20 @@ fn task_transfer(task: &V, input: &V, chunk: bool) -> Result<V> {
         let desktop = std::env::home_dir()
             .context("Missing home")?
             .join("Desktop");
-        ensure!(
-            path.parent() == Some(desktop.as_path())
-                && path.canonicalize()? == path
-                && report["status"] == "completed"
-                && (rows(&report["files"]).any(|f| *f == input["path"])
-                    || display::reported_documents(text(report, "summary"))
-                        .iter()
-                        .any(|f| Path::new(f) == path)),
-            "Unknown document"
-        );
+        ensure!(path.parent() == Some(desktop.as_path()) && path.canonicalize()? == path, "Unknown document");
+        let (start, end) = if let Some(window) = direct {
+            window
+        } else {
+            ensure!(
+                report["status"] == "completed"
+                    && (rows(&report["files"]).any(|f| *f == input["path"])
+                        || display::reported_documents(text(report, "summary"))
+                            .iter().any(|f| Path::new(f) == path)),
+                "Unknown document"
+            );
+            (task["createdAt"].as_u64().context("Unknown task date")?,
+             record["reportedAt"].as_u64().context("Unknown report date")?)
+        };
         let meta = path.metadata()?;
         let created = meta
             .created()?
@@ -47,11 +78,7 @@ fn task_transfer(task: &V, input: &V, chunk: bool) -> Result<V> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis() as u64;
         ensure!(
-            created >= task["createdAt"].as_u64().context("Unknown task date")?
-                && created.max(modified)
-                    <= record["reportedAt"]
-                        .as_u64()
-                        .context("Unknown report date")?,
+            created >= start && created.max(modified) <= end,
             "Document changed"
         );
         return serve(text(input, "path"), input, chunk);
@@ -266,6 +293,7 @@ fn transfer(workspace: &str, request: &V, chunk: bool) -> Result<V> {
             Some("mp3") => "audio/mpeg",
             Some("wav") => "audio/wav",
             Some("pdf") => "application/pdf",
+            Some("svg") => "image/svg+xml",
             Some("png") => "image/png",
             Some("jpeg" | "jpg") => "image/jpeg",
             Some("csv") => "text/csv",
@@ -405,4 +433,19 @@ fn media_preview_round_trip() -> Result<()> {
         ensure!(original == fs::read(path)?);
     }
     Ok(())
+}
+
+#[test]
+fn direct_image_requires_an_exact_completed_reply() {
+    let path = "/Users/me/Desktop/bike.svg";
+    let mut v = json!({"turns":[{"role":"assistant","startedAt":1,"completedAt":9,
+        "timeline":[{"type":"text","text":"![bike](/Users/me/Desktop/bike.png) and `/Users/me/Desktop/bike.svg`"}]}]});
+    assert_eq!(delivery_window(&v, path), Some((1,9)));
+    assert_eq!(delivery_window(&v, "/Users/me/Desktop/bike.png"), Some((1,9)));
+    assert_eq!(delivery_window(&v, "/Users/me/Desktop/other.svg"), None);
+    v["turns"][0]["role"] = json!("user");
+    assert_eq!(delivery_window(&v, path), None);
+    v["turns"][0]["role"] = json!("assistant");
+    v["turns"][0]["completedAt"] = V::Null;
+    assert_eq!(delivery_window(&v, path), None);
 }

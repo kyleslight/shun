@@ -1380,7 +1380,14 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
             "PPTX" | "PPT" => 0xd85431, "PDF" => 0xd74348, "XLSX" | "XLS" => 0x198756, _ => 0x3975cb,
         };
         let vector = ext == "SVG";
-        if vector {
+        if vector || matches!(ext.as_str(), "PNG" | "JPG" | "JPEG" | "WEBP") {
+            let sibling = |suffix: &str| turn["documents"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(std::path::Path::new)
+                .find(|other| other.parent() == path.parent() && other.file_stem() == path.file_stem()
+                    && other.extension().is_some_and(|e| e.eq_ignore_ascii_case(suffix)))
+                .map(std::path::Path::to_path_buf);
+            if ext == "PNG" && sibling("svg").is_some() { continue; }
+            let alternate = if vector { sibling("png") } else { None };
             let source: ImageSource = if let Some(xml) = &svg {
                 Arc::new(Image::from_bytes(ImageFormat::Svg, xml.as_bytes().to_vec())).into()
             } else {
@@ -1392,7 +1399,11 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
                 .child(img(source.clone()).size_full().rounded(px(16.)).object_fit(ObjectFit::Contain))
                 .on_click(move |_, w, cx| {
                     viewer.update(cx, |s, cx| {
-                        s.open_vector(source.clone(), path.clone(), svg.clone());
+                        if vector {
+                            s.open_vector(source.clone(), path.clone(), svg.clone(), alternate.clone());
+                        } else {
+                            s.open_preview(path.clone(), cx);
+                        }
                         s.panel_focus.focus(w, cx);
                         cx.notify()
                     });
