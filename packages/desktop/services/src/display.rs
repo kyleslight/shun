@@ -465,6 +465,7 @@ pub(crate) fn chat_progress(a: &V) -> V {
         .or_else(|| output["goal"].as_str())
         .unwrap_or("");
     let (running, finished, target) = match name {
+        "vault_app_store_connect" => (("Connecting to","正在连接"),("Connected to","已连接"),"App Store Connect"),
         "vault_github_account" => (("Verifying account", "正在核对账号"), ("Verified account", "已核对账号"), "GitHub"),
         "web_search" => (
             ("Searching for", "正在搜索"),

@@ -161,6 +161,7 @@ The standalone directory is empty. No setup or inspection is required merely bec
 pub fn registry(task: &V, personal: bool) -> V {
     let mut all = schemas(personal);
     if task["parentTaskId"].is_string() && task["purpose"] != "background" && !personal {
+        vault::register_web(all.as_array_mut().unwrap());
         all.as_array_mut().unwrap().push(delegation::report_schema());
     }
     if task["purpose"] == "background"
@@ -395,6 +396,7 @@ pub async fn execute(
     }
     let validated = validate(name, &spec["function"]["parameters"], &input)?;
     let args = &validated;
+    if name == "vault_app_store_connect" { return vault::app_store_connect(args).await; }
     if name == "vault_github_account" { return vault::execute().await; }
     if matches!(name, "browser_debug" | "browser_preview_act") {
         let mut snapshot = preview::execute(db, id, &working(&task), name, args).await?;

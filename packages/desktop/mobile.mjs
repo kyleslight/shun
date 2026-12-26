@@ -63,6 +63,7 @@ export function mobileRequests(call){
         return remoteTaskList(tasks.map(t=>({...t,workspace:t.workspace||'',turns:t.hasMessages?[{id:t.activeRun||'',role:'assistant',content:''}]:[]})),running)
       }
       case 'assistant.open':return {id:(await call(kind)).id}
+      case "vault.resolve":return call(kind,{id:p.id,account:p.account,sealed:p.sealed})
       case 'assistant.overview':{
         const v=await call(kind,p)
         return {...v,schedules:v.schedules.map(({id,name,status,nextRunAt,lastRunAt,lastStatus})=>({id,name,status,nextRunAt,lastRunAt,lastStatus}))}
