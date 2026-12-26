@@ -262,12 +262,37 @@ private enum WebsiteLogin {
         try FileManager.default.createDirectory(at:profile,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         let browser = Process()
         browser.executableURL = bundle.appendingPathComponent("Contents/MacOS/Google Chrome")
-        browser.arguments = ["--user-data-dir="+profile.path,"--no-first-run","--no-default-browser-check","--disable-sync","https://"+host+"/"]
+        browser.arguments = ["--user-data-dir="+profile.path,"--no-first-run","--no-default-browser-check","--disable-sync","--new-window","https://"+host+"/"]
         browser.environment = ["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","TMPDIR":NSTemporaryDirectory()]
         browser.standardInput = FileHandle.nullDevice
         browser.standardOutput = FileHandle.nullDevice
         browser.standardError = FileHandle.nullDevice
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.activate(ignoringOtherApps:true)
         try browser.run()
+        // A second Chrome launch forwards the URL to the process owning this
+        // profile and exits. Activating Chrome by bundle ID can select a different user.
+        let lock = profile.appendingPathComponent("SingletonLock")
+        let deadline = Date().addingTimeInterval(12)
+        var foreground = false
+        repeat {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+            guard let owner = try? FileManager.default.destinationOfSymbolicLink(atPath:lock.path),
+                  let suffix = owner.split(separator:"-").last, let pid = Int32(suffix),
+                  let chrome = NSRunningApplication(processIdentifier:pid),
+                  chrome.bundleURL?.standardizedFileURL.path == bundle.standardizedFileURL.path,
+                  chrome.isFinishedLaunching else { continue }
+            if chrome.isHidden { chrome.unhide() }
+            if #available(macOS 14.0, *) { app.yieldActivation(to:chrome) }
+            chrome.activate(options:[.activateAllWindows,.activateIgnoringOtherApps])
+            RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+            foreground = chrome.isActive
+        } while !foreground && Date() < deadline
+        guard foreground else {
+            sendEvent(["result":"background"])
+            return
+        }
         if changed { sites[host] = provider; try save(sites) }
         sendEvent(["result":"launched","site":host,"provider":provider])
     }
