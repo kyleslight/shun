@@ -647,9 +647,11 @@ async fn submit_inner(db: Shared, id: &str, input: V, live: bool) -> Result<V> {
     if task["purpose"] == "assistant" {
         provider["boundedReplay"] = json!(true);
         provider["waitForRecovery"] = json!(true);
-        // The conversational session handles direct replies and brief checks.
-        // Delegated work uses its own selection and retains the configured effort.
-        provider["reasoningEffort"] = json!("off");
+        // Keep the first decision in the same request as the answer or action.
+        // Honor explicit effort settings; delegated tasks select independently.
+        if provider["reasoningEffort"].is_null() {
+            provider["reasoningEffort"] = json!("low");
+        }
         provider["turnGuidance"] = json!(
             "For a bounded current fact check use web tools after the opening, without tool discovery or shell commands. Stay within the requested sources. Check current primary sources before contradicting a premise that could reflect a recent development. Use fetched passages returned by web_search directly when sufficient. Read a page separately only for missing evidence. If results are unrelated or missing, try independent sources and alternate phrasing. Never infer a negative answer from an unsuccessful search. Reserve research_fanout for in-depth independent investigations. Batch independent queries in queries and independent pages in urls. Issue independent web_search and web_read calls together in the same turn."
         );
