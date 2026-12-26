@@ -810,10 +810,52 @@ fn chat_reaction_keeps_prose_and_hides_uncommitted_text() {
     assert!(!m["blocks"].to_string().contains("🙏"));
 }
 
+fn published_page(link: &str) -> Option<&str> {
+    let host = link.strip_prefix("https://")?.split(['/', '?', '#']).next()?;
+    let name = host.strip_suffix(".shunagent.site")?;
+    (!name.is_empty() && name != "sites-api" && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(host)
+}
+
+fn rich_cards(blocks: &mut Vec<V>, chat: bool) -> Vec<V> {
+    let mut cards = Vec::new();
+    blocks.retain_mut(|block| {
+        if chat && block["kind"] == "code" {
+            let svg = text(block, "text").trim();
+            if svg.len() <= 256000 && (svg.starts_with("<svg ") || svg.starts_with("<svg>")) && svg.ends_with("</svg>") {
+                cards.push(json!({"svg":svg}));
+                return false;
+            }
+        }
+        if let Some(spans) = block.get_mut("spans").and_then(V::as_array_mut) {
+            spans.retain_mut(|span| {
+                let link = text(span, "href");
+                let Some(host) = published_page(link) else { return true };
+                let label = text(span, "text");
+                if !cards.iter().any(|c| c["url"] == link) {
+                    cards.push(json!({"url":link,"host":host,"title":if label == link { host } else { label }}));
+                }
+                label != link
+            });
+            return !spans.is_empty();
+        }
+        true
+    });
+    cards
+}
+
+#[test]
+fn chat_delivers_drawings_and_published_pages() {
+    let view = desktop_message(&json!({"role":"assistant","content":"[Demo](https://demo.shunagent.site/)\n\n```svg\n<svg></svg>\n```"}), "chat", &V::Null, true);
+    assert_eq!(view["richCards"][0]["title"], "Demo");
+    assert_eq!(view["richCards"][1]["svg"], "<svg></svg>");
+    assert!(published_page("https://demo.shunagent.site.example.com/").is_none());
+    assert!(is_document("/tmp/image.svg"));
+}
+
 fn is_document(path: &str) -> bool {
     let target = Path::new(path);
     target.is_absolute() && !path.starts_with("//") && matches!(target.extension().unwrap_or_default().to_ascii_lowercase().to_str(),
-        Some("pptx"|"ppt"|"key"|"docx"|"doc"|"xlsx"|"xls"|"pdf"|"csv"|"pages"|"numbers"|"zip"|"txt"|"md"|"rtf"|"png"|"jpg"|"jpeg"|"mp4"|"mov"|"m4v"|"webm"|"webp"|"wav"|"mp3"|"m4a"|"flac"|"aac"|"ogg"))
+        Some("pptx"|"ppt"|"key"|"docx"|"doc"|"xlsx"|"xls"|"pdf"|"csv"|"pages"|"numbers"|"zip"|"txt"|"md"|"rtf"|"svg"|"png"|"jpg"|"jpeg"|"mp4"|"mov"|"m4v"|"webm"|"webp"|"wav"|"mp3"|"m4a"|"flac"|"aac"|"ogg"))
 }
 
 // Older reports often used bare paths followed immediately by Chinese punctuation.
@@ -1151,7 +1193,8 @@ pub fn desktop_message(t: &V, id: &str, active: &V, personal: bool) -> V {
         }
         _ => None,
     };
-    json!({"documents":documents,"quote":quote,"requestSent":t["requestSent"]==true,"taskCards":cards,"error":t["error"],"elapsedSeconds":elapsed,"live":live,"tail":tail,"id":t["id"],"role":t["role"],"startedAt":t["startedAt"],"content":content,"updateTask":update["taskId"],"blocks":blocks,"attachments":attachments(&t["attachments"],id),"waiting":if waiting{json!("now")}else{V::Null},"phase":if live{t["phase"].clone()}else if t["error"]==true{json!("Request failed")}else{json!("")}})
+    let rich = if handoff { rich_cards(&mut blocks, personal) } else { vec![] };
+    json!({"richCards":rich,"documents":documents,"quote":quote,"requestSent":t["requestSent"]==true,"taskCards":cards,"error":t["error"],"elapsedSeconds":elapsed,"live":live,"tail":tail,"id":t["id"],"role":t["role"],"startedAt":t["startedAt"],"content":content,"updateTask":update["taskId"],"blocks":blocks,"attachments":attachments(&t["attachments"],id),"waiting":if waiting{json!("now")}else{V::Null},"phase":if live{t["phase"].clone()}else if t["error"]==true{json!("Request failed")}else{json!("")}})
 }
 
 #[test]

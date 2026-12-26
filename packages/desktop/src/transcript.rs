@@ -1360,24 +1360,54 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
                 }),
         );
     }
-    for (n, file) in turn["documents"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
+    let deliveries = turn["documents"].as_array().into_iter().flatten()
+        .chain(turn["richCards"].as_array().into_iter().flatten());
+    for (n, card) in deliveries.enumerate() {
+        let file = card.as_str().unwrap_or_default();
+        let site = card["url"].as_str().map(str::to_owned);
+        let svg = card["svg"].as_str().map(str::to_owned);
         let path = std::path::PathBuf::from(file);
-        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = if site.is_some() { card["title"].as_str().unwrap_or_default().to_owned() }
+            else if svg.is_some() { "Illustration.svg".to_owned() }
+            else { path.file_name().unwrap_or_default().to_string_lossy().into_owned() };
         let ext = path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
-        let ext = if matches!(ext.as_str(), "DOCX" | "DOC") { "Word".to_owned() } else { ext };
+        let ext = if site.is_some() { card["host"].as_str().unwrap_or_default().to_owned() }
+            else if svg.is_some() { "SVG".to_owned() }
+            else if matches!(ext.as_str(), "DOCX" | "DOC") { "Word".to_owned() } else { ext };
         let tint = match ext.as_str() {
+            _ if site.is_some() => 0x247c79,
             "PPTX" | "PPT" => 0xd85431, "PDF" => 0xd74348, "XLSX" | "XLS" => 0x198756, _ => 0x3975cb,
         };
         body = body.child(div().flex().mt(px(4.)).child(
             row(("document", n)).w(px(316.)).max_w_full().h(px(64.)).rounded(px(16.))
                 .bg(theme::color(0x242424)).px(px(13.))
                 .child(div().w(px(34.)).h(px(39.)).flex_none().rounded(px(8.)).bg(rgb(tint))
-                    .text_color(rgb(0xffffff)).flex().items_center().justify_center().child(icon!("file", 20.)))
+                    .text_color(rgb(0xffffff)).flex().items_center().justify_center().child(if site.is_some() { icon!("monitor", 20.) } else { icon!("file", 20.) }))
                 .child(div().flex_1().min_w_0().flex().flex_col()
                     .child(div().truncate().text_size(px(14.)).text_color(theme::color(0xe8e8e8)).child(name))
-                    .child(div().text_size(px(11.)).child(ext)))
+                    .child(div().truncate().text_size(px(11.)).child(ext)))
                 .child(icon!("chevron-right", 13.))
-                .on_click(move |_, _, cx| { cx.open_with_system(&path); })
+                .on_click(move |_, window, cx| {
+                    if let Some(url) = &site {
+                        cx.open_url(url);
+                    } else if let Some(xml) = &svg {
+                        use std::io::Write;
+                        let result = (|| -> std::io::Result<_> {
+                            let dir = std::env::home_dir().ok_or(std::io::ErrorKind::NotFound)?.join("Downloads");
+                            let mut file = tempfile::Builder::new().prefix("Illustration-").suffix(".svg").tempfile_in(dir)?;
+                            file.write_all(xml.as_bytes())?;
+                            Ok(file.keep()?.1)
+                        })();
+                        match result {
+                            Ok(path) => cx.reveal_path(&path),
+                            Err(_) => {
+                                let _ = window.prompt(PromptLevel::Warning, theme::tr("Could not save the SVG in Downloads.", "无法将 SVG 保存到下载文件夹。"), None, &[theme::tr("OK", "好")], cx);
+                            }
+                        }
+                    } else {
+                        cx.open_with_system(&path);
+                    }
+                })
         ));
     }
     let targets = turn["taskCards"].as_array().into_iter().flatten()
