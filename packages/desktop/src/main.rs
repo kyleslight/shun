@@ -962,9 +962,7 @@ impl Desktop {
                         .iter()
                         .rposition(|t| t["role"] == "user")
                         .map(|offset| old_len + offset);
-                    self.exchange = if self.personal() {
-                        None
-                    } else if op == "open" {
+                    self.exchange = if op == "open" {
                         self.running
                             .then(|| self.turns.iter().rposition(|t| t["role"] == "user"))
                             .flatten()
@@ -1198,7 +1196,7 @@ impl Render for Desktop {
             let view = cx.entity();
             let measured = std::rc::Rc::new(std::cell::Cell::new(px(0.)));
             let height = measured.clone();
-            let top = if personal { 84. } else { 0. };
+            let top = if personal { 96. } else { 0. };
             let bottom = if overlay { motion::FEED_FADE } else { 0. };
             feed = feed
                 .relative()

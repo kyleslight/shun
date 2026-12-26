@@ -427,7 +427,7 @@ pub(crate) fn chat_progress(a: &V) -> V {
         args["progressCount"] = json!(format!("{}/{}", done + failed, total));
     }
     if matches!(text(a, "state"), "error" | "cancelled") || failed > 0 && !live && done == 0 {
-        return json!({"progressEn":"That attempt didn’t work","progressZh":"刚才这一步没成功"});
+        return json!({});
     }
     let name = text(a, "name");
     if live {
@@ -465,6 +465,7 @@ pub(crate) fn chat_progress(a: &V) -> V {
         .or_else(|| output["goal"].as_str())
         .unwrap_or("");
     let (running, finished, target) = match name {
+        "vault_github_account" => (("Verifying account", "正在核对账号"), ("Verified account", "已核对账号"), "GitHub"),
         "web_search" => (
             ("Searching for", "正在搜索"),
             ("Searched for", "已搜索"),
@@ -540,6 +541,15 @@ pub(crate) fn chat_progress(a: &V) -> V {
         );
     }
     args
+}
+
+#[test]
+fn intermediate_failures_are_not_chat_progress() {
+    for state in ["cancelled", "error"] {
+        assert_eq!(chat_progress(&json!({"name":"web_read","state":state})), json!({}));
+    }
+    assert_eq!(chat_progress(&json!({"name":"web_search","state":"done",
+        "fanout":{"lines":[{"state":"failed"}]}})), json!({}));
 }
 
 #[test]

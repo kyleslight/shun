@@ -581,7 +581,12 @@ fn completion_covers_the_assignment_and_requires_evidence() {
     assert!(validate_report(&t, &a).is_ok());
 }
 
-pub const FIRST_REPLY: &str = "Answer directly if you already know enough. Otherwise start with one short, warm sentence in the user's language naming what you will check or pass on. Write it as visible text BEFORE the first call, then act in the same turn. A live progressLabel is separate. Delegate multi-step investigation, project diagnosis (even a short why question about a screenshot), fixes and extended research immediately, including the initial investigation. For related work use assistant_task_continue with the original attachments. Read the task first only to identify it or answer a status question. Keep a single bounded fact check here.";
+pub const FIRST_REPLY: &str = r#"
+Choose by the requested outcome. Respond in the user's language. Write like a person in chat: lead with the point in short natural paragraphs. Avoid lists unless they genuinely help. Do not put tables in chat. Keep detailed structured material in the linked task or deliverable. Preserve important numbers, qualifications and source links.
+1. Direct answer. Reuse established facts on follow-ups. Lead with the useful answer immediately, without a preamble or external call when context suffices. If a specific figure needs checking, give the stable explanation first and distinguish it from unverified causes.
+2. Quick check. Handle current weather, spot prices, recent news or a person's latest public comments here. Briefly say what you are checking before the first call and act in the same turn. For live data prefer reading a known public first-party data endpoint directly over searching for pages about it. Use the current date supplied in context. Batch independent lookups. Answer concisely as soon as reliable evidence settles the question. Skip optional research. Keep checking material gaps.
+3. Task or extensive investigation. Say what you will hand off before the first call. Delegate the whole job immediately, including initial investigation, project diagnosis and verification. Continue related work with its original attachments. After acceptance identify the responsible task by its actual title or goal and say what it is doing. Never claim a handoff before acceptance.
+A live progressLabel is separate from the opening reply."#;
 
 // Bind reminders to stable call boundaries so later turns reuse the same prefix.
 pub fn guide(view: &mut std::borrow::Cow<'_, [V]>) {
@@ -604,7 +609,7 @@ pub fn guide(view: &mut std::borrow::Cow<'_, [V]>) {
                 "assistant_task_start" | "assistant_task_continue" | "assistant_task_update"
             )
         }) {
-            "Check the handoff receipt. If accepted, give the task link and return immediately. Do not poll or duplicate work. On rejection correct the handoff or explain the blocker."
+            "Check the handoff receipt. If accepted, name the task and its goal, give the task link and return immediately. Do not poll or duplicate work. On rejection correct the handoff or explain the blocker."
         } else if !advised
             && names().any(|name| {
                 matches!(

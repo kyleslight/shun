@@ -20,6 +20,7 @@ run('cargo','build','--release','--locked','--manifest-path','../native/Cargo.to
 rmSync(app,{recursive:true,force:true})
 mkdirSync(bin, { recursive: true })
 mkdirSync(resources,{recursive:true})
+run('swiftc','-O','ShunVault.swift','-o',bin+'/ShunVault')
 run('swiftc','-O','PairingStore.swift','-o',bin+'/ShunPairing')
 run('codesign','--force','--sign','-',bin+'/ShunPairing')
 run(process.execPath, '../../scripts/build-desktop-driver.mjs', '--host-only')
@@ -47,8 +48,8 @@ writeFileSync(app + '/Contents/Info.plist', `<?xml version="1.0" encoding="UTF-8
 run('codesign', '--force', '--deep', '--sign', '-', app)
 if (signingKey) {
   const options = process.env.SHUN_DISTRIBUTION === '1' ? ['--timestamp', '--options', 'runtime'] : ['--timestamp=none']
-  for (const target of [resources+'/desktop-driver', resources+'/ios-simulator-driver', bin+'/ShunPairing', bin+'/shun', app]) {
-    run('codesign', '--force', ...options, '--sign', signingKey, target)
+  for (const target of [resources+'/desktop-driver', resources+'/ios-simulator-driver', bin+'/ShunPairing', bin+'/ShunVault', bin+'/shun', app]) {
+    run('codesign', '--force', ...options, ...(target === bin+'/ShunVault' && !options.includes('runtime') ? ['--options','runtime'] : []), '--sign', signingKey, target)
   }
 }
 run('codesign', '--verify', '--deep', '--strict', app)

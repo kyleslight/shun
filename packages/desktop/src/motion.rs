@@ -598,13 +598,13 @@ pub fn typing() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         |bounds, _, w, _| {
-            let phase = research_phase(Instant::now(), 1.25);
+            let phase = research_phase(Instant::now(), 1.08);
             for n in 0..3 {
-                let t = (phase - n as f32 * 0.14).rem_euclid(1.);
-                let pulse = (t.min(0.5) * std::f32::consts::TAU).sin();
+                let t = (phase - n as f32 * 0.125).rem_euclid(1.);
+                let pulse = (t.min(0.5) * std::f32::consts::TAU).sin().powi(2);
                 let mut ink = theme::color(0xababab);
                 ink.a = 0.5 + 0.45 * pulse;
-                let origin = bounds.origin + point(px(1. + n as f32 * 9.), px(9. - 3. * pulse));
+                let origin = bounds.origin + point(px(1. + n as f32 * 9.), px(9. - 4. * pulse));
                 w.paint_quad(
                     fill(Bounds::new(origin, size(px(5.), px(5.))), ink).corner_radii(px(2.5)),
                 );

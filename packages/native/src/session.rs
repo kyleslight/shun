@@ -442,6 +442,9 @@ impl Prefix {
         // Long replays require a recent measured hit.
         let ttl = if self.tokens <= PERSONAL_REPLAY {
             10 * maintenance::IDLE
+        } else if self.tokens <= 2 * PERSONAL_REPLAY {
+            // A short lookup often takes a follow-up just over the replay target.
+            5 * maintenance::IDLE
         } else {
             maintenance::IDLE
         };
@@ -517,7 +520,12 @@ fn warm_replay_requires_a_matching_prefix_and_expires() {
     key.at = now() - 2 * maintenance::IDLE;
     assert!(check(&key, json!([]), 24000).is_some());
     key.tokens = PERSONAL_REPLAY + 1;
+    assert!(check(&key, json!([]), 24000).is_some());
+    key.at = now() - 6 * maintenance::IDLE;
     assert!(check(&key, json!([]), 24000).is_none());
+    key.tokens = 2 * PERSONAL_REPLAY + 1;
+    key.at = now() - 2 * maintenance::IDLE;
+    assert!(check(&key, json!([]), 40000).is_none());
     key.tokens = 9000;
     key.at = 0;
     assert!(check(&key, json!([]), 24000).is_none());
@@ -639,11 +647,11 @@ async fn submit_inner(db: Shared, id: &str, input: V, live: bool) -> Result<V> {
     if task["purpose"] == "assistant" {
         provider["boundedReplay"] = json!(true);
         provider["waitForRecovery"] = json!(true);
-        if provider["reasoningEffort"].is_null() {
-            provider["reasoningEffort"] = json!("low");
-        }
+        // The conversational session handles direct replies and brief checks.
+        // Delegated work uses its own selection and retains the configured effort.
+        provider["reasoningEffort"] = json!("off");
         provider["turnGuidance"] = json!(
-            "For a bounded current fact check use web tools after the opening, without tool discovery or shell commands. Stay within the requested sources. Check current primary sources before contradicting a premise that could reflect a recent development. Use web_search for discovery, then verify the claim in fetched text. If results are unrelated or missing, try independent sources and alternate phrasing. Never infer a negative answer from an unsuccessful search. Reserve research_fanout for in-depth independent investigations. Batch independent queries in queries and independent pages in urls. Issue independent web_search and web_read calls together in the same turn."
+            "For a bounded current fact check use web tools after the opening, without tool discovery or shell commands. Stay within the requested sources. Check current primary sources before contradicting a premise that could reflect a recent development. Use fetched passages returned by web_search directly when sufficient. Read a page separately only for missing evidence. If results are unrelated or missing, try independent sources and alternate phrasing. Never infer a negative answer from an unsuccessful search. Reserve research_fanout for in-depth independent investigations. Batch independent queries in queries and independent pages in urls. Issue independent web_search and web_read calls together in the same turn."
         );
     }
     provider["background"] =

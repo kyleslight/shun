@@ -27,6 +27,7 @@ fn resources() -> Result<PathBuf> {
     bail!("No bundled resources")
 }
 mod delegation;
+mod vault;
 mod recall;
 mod research;
 use anyhow::{Context, Result, bail, ensure};
@@ -141,6 +142,7 @@ async fn dispatch(db: Shared, method: &str, mut input: V) -> Result<V> {
             }
             Ok(snapshot)
         }
+        "vault.resolve" => vault::resolve(&input),
         "task.stop" => {
             session::stop(&db, &id).await?;
             Ok(json!(true))

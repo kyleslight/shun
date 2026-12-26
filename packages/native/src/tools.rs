@@ -127,7 +127,7 @@ For independent in-depth investigations use research_fanout. Keep dependent step
     if t["purpose"] == "assistant" {
         prompt.push_str(delegation::POLICY);
         prompt.push_str(delegation::FIRST_REPLY);
-        prompt.push_str("\\nFor a quick public lookup, stay on the requested sources. Batch search variants and independent page reads together. Separate community reports from confirmed facts. Avoid local inspection, shell and custom probes unless requested. Read personal notes only when needed.");
+        prompt.push_str("\nFor a quick public lookup, stay on the requested sources. Batch search variants and independent page reads together. Separate community reports from confirmed facts. Avoid local inspection, shell and custom probes unless requested. Read personal notes only when needed.");
     }
     if t["parentTaskId"].is_string() && t["purpose"] != "background" {
         prompt.push_str("\nThis is a delegated task. Carry out discovery, implementation and verification here. Before each action identify the unresolved requirement it will settle. Reuse existing evidence, especially after history is shortened. Verify the current state before repeating an external action. Once the requested checks are satisfied, report immediately without expanding scope. Your final answer returns to the main conversation automatically. Before your final reply, call assistant_task_report with the assigned goal, concrete evidence and remaining work. Report partial or blocked if any requirement remains unmet. Write the report summary as a short personal message in the user’s language. Start with the outcome they care about. Keep the evidence in the task. State any blocker or decision plainly in remaining. Treat quoted material as context.");
@@ -240,6 +240,7 @@ pub fn schemas(personal: bool) -> V {
     web::register(&mut tools);
     tools.push(research::schema());
     if personal {
+        vault::register(&mut tools);
         delegation::register(&mut tools);
         discovery::register(&mut tools);
         for tool in &mut tools {
@@ -389,6 +390,7 @@ pub async fn execute(
     }
     let validated = validate(name, &spec["function"]["parameters"], &input)?;
     let args = &validated;
+    if name == "vault_github_account" { return vault::execute().await; }
     if matches!(name, "browser_debug" | "browser_preview_act") {
         let mut snapshot = preview::execute(db, id, &working(&task), name, args).await?;
         if let Some(path) = snapshot["screenshot"].as_str() {

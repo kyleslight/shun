@@ -128,6 +128,22 @@ fn proxy() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+// Some resolvers synthesize a Teredo answer next to a usable A record.
+// Never dial transition addresses. Keep rejecting the whole set if any
+// other entry is private, loopback, link-local or otherwise non-public.
+fn page_addresses(
+    mut addresses: Vec<std::net::SocketAddr>,
+) -> Result<Vec<std::net::SocketAddr>> {
+    if addresses.iter().any(|a| a.is_ipv4() && public(a.ip())) {
+        addresses.retain(|a| !matches!(a.ip(), IpAddr::V6(v) if v.segments()[..2] == [0x2001, 0]));
+    }
+    ensure!(
+        !addresses.is_empty() && addresses.iter().all(|a| public(a.ip())),
+        "Expected a public web address"
+    );
+    Ok(addresses)
+}
+
 async fn get(mut url: Url, search: bool) -> Result<(Url, String)> {
     for _ in 0..5 {
         ensure!(
@@ -159,10 +175,7 @@ async fn get(mut url: Url, search: bool) -> Result<(Url, String)> {
                 tokio::net::lookup_host((host, url.port_or_known_default().unwrap()))
                     .await?
                     .collect();
-            ensure!(
-                !addresses.is_empty() && addresses.iter().all(|a| public(a.ip())),
-                "Expected a public web address"
-            );
+            let addresses = page_addresses(addresses)?;
             builder = builder.resolve_to_addrs(host, &addresses);
         }
         // Apply public routing to page reads as well as search, after
@@ -881,6 +894,27 @@ pub async fn execute(name: &str, args: &V, update: &mut kernel::Update<'_>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn page_addresses_discard_transition_records_but_reject_mixed_private_answers() {
+        let v4 = "1.1.1.1:443".parse().unwrap();
+        let transition = "[2001::1234]:443".parse().unwrap();
+        assert_eq!(page_addresses(vec![transition, v4]).unwrap(), vec![v4]);
+        assert!(page_addresses(vec![transition]).is_err());
+        for addr in ["[::1]:443", "10.0.0.1:443", "169.254.169.254:443", "127.0.0.1:443"] {
+            assert!(page_addresses(vec![v4, transition, addr.parse().unwrap()]).is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual public data endpoint check"]
+    async fn live_page_read() {
+        let url = Url::parse(&std::env::var("SHUN_READ_SMOKE").unwrap()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), read_page(url, 512, None, ""))
+            .await.unwrap().unwrap();
+        assert!(result.starts_with("Fetched page:"));
+        assert!(result.lines().skip(1).any(|s| !s.trim().is_empty()));
+    }
+
     #[test]
     fn table_rows_preserve_column_order_and_empty_cells() {
         let html = "<table><tr><th>Label</th><th>Price</th><th>Time</th></tr><tr><td><p><a href='/detail'>Large <b>Max</b></a></p></td><td></td><td>23</td></tr></table>";

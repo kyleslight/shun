@@ -357,6 +357,7 @@ impl Requests {
                     .collect(),
             )),
             "assistant.open" => Ok(keep(&call(k, json!({})).await?, "id")),
+            "vault.resolve" => call(k, keep(p, "id account")).await,
             "assistant.overview" => {
                 let mut v = call(k, keep(p, "limit memoriesOffset runsOffset")).await?;
                 for s in v["schedules"].as_array_mut().into_iter().flatten() {

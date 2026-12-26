@@ -813,6 +813,22 @@ impl Message<'_> {
                     }
                     div().child(group.children(self.media(&b["attachments"], false)))
                 }
+                "table" if self.chat && b["rows"].as_array().is_some_and(|rows| rows.len() > 1) => {
+                    let mut paragraphs = div().flex().flex_col().gap(px(7.));
+                    for cells in b["rows"].as_array().into_iter().flatten().skip(1) {
+                        let mut parts = Vec::new();
+                        for (column, cell) in cells.as_array().into_iter().flatten().enumerate() {
+                            if column > 0 { parts.push(json!({"text":" · "})); }
+                            if let Some(header) = b["rows"][0][column].as_array() {
+                                parts.extend(header.iter().cloned());
+                                parts.push(json!({"text":" "}));
+                            }
+                            parts.extend(cell.as_array().into_iter().flatten().cloned());
+                        }
+                        paragraphs = paragraphs.child(self.inline(&Value::Array(parts)));
+                    }
+                    paragraphs
+                }
                 "table" => {
                     let mut table = div()
                         .w_full()
@@ -1184,7 +1200,7 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
     if chat && !user && turn["live"] == true {
         let tools = || turn["blocks"].as_array().into_iter().flatten().rev()
             .flat_map(|b| b["tools"].as_array().into_iter().flatten().rev());
-        let tool = tools().find(|t| t["state"] == "running").or_else(|| tools().next());
+        let tool = tools().find(|t| t["state"] == "running");
         let progress = tool.map(|t| &t["progress"]).unwrap_or(&Value::Null);
         let target = field(progress, "progressTarget");
         let count = field(progress, "progressCount");
@@ -1194,11 +1210,11 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
             if !chinese || target.is_ascii() { label.push(' '); }
             label.push_str(&target);
         }
-        let status = div().flex().max_w_full().items_center().h(px(34.)).gap(px(9.))
+        let status = div().flex().max_w_full().items_center().h(px(37.)).gap(px(9.))
             .text_size(px(13.)).text_color(theme::color(0xd0d0d0))
-            .child(img(state.mark.clone()).size(px(22.)).flex_none())
-            .when_else(label.is_empty(), |d| d.child(motion::typing()), |d| {
-                d.child(div().flex().min_w_0().items_center().gap(px(8.))
+            .when_else(label.is_empty(), |d| d.child(chat_bubble(false).child(motion::typing())), |d| {
+                d.child(img(state.mark.clone()).size(px(22.)).flex_none())
+                    .child(div().flex().min_w_0().items_center().gap(px(8.))
                     .child(div().min_w_0().truncate().child(label))
                     .when(!count.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).child(count)))
                     .with_animation(("chat-progress",index), Animation::new(Duration::from_millis(2600)).repeat(),

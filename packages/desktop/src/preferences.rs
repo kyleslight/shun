@@ -1028,7 +1028,22 @@ impl Desktop {
             body=body.child(boxed().child(theme::tr("Tools run automatically","工具自动运行")).child(caption(theme::label("A workspace sets the working directory. Absolute paths use your account permissions."))))
                 .child(setting_line("Task portability").gap(px(6.)).child(control("import","Import").on_click(cx.listener(|s,_,_,cx|s.panel_request(json!({"op":"preferences","text":"import"}),cx))))
                 .when(!self.selected.is_empty(),|d|d.child(control("export","Export current").on_click(cx.listener(|s,_,_,cx|s.panel_request(json!({"op":"preferences","text":"export","target":{"taskId":s.selected}}),cx))))))
-                .child(caption(theme::label("Move messages and tool history. Uploaded file binaries stay on this device.")))
+                .child(caption(theme::label("Move messages and tool history. Uploaded file binaries stay on this device.")));
+            #[cfg(target_os = "macos")]
+            {
+                body = body.child(setting_line("Shun Vault").child(
+                    control("manage-vault", theme::tr("Manage", "管理")).on_click(cx.listener(|s, _, _, cx| {
+                        let opened = std::env::current_exe().and_then(|exe| {
+                            std::process::Command::new(exe.with_file_name("ShunVault"))
+                                .arg("manage").env_clear().spawn()
+                        });
+                        match opened {
+                            Ok(mut child) => { std::thread::spawn(move || { let _ = child.wait(); }); }
+                            Err(_) => { s.ui.failed = true; cx.notify(); }
+                        }
+                    })),
+                ));
+            }
         } else if page == "publisher" {
             body = body.child(self.publisher_form(cx))
         } else if matches!(page, "connection" | "deployment") {
