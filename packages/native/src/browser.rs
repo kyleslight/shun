@@ -219,6 +219,43 @@ fn account_matches(page: &V, account: &str) -> bool {
                 .as_array()
                 .is_some_and(|items| items.iter().any(|e| matches(text(e, "name")))))
 }
+async fn google_frame(tab: &LoginTab, site: &str) -> Result<&'static str> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    let account = fs::read_to_string(home().join("website-google-account"))?;
+    let active = request(&tab.0, "tab.activate", json!({"tabId":tab.1})).await?;
+    ensure!(
+        active["active"] == true && origin(text(&active, "url"), site),
+        "Site changed"
+    );
+    request(
+        &tab.0,
+        "tab.release",
+        json!({"tabId":tab.1,"closeTab":false}),
+    )
+    .await?;
+    let mut child = tokio::process::Command::new(env::current_exe()?.with_file_name("ShunVault"))
+        .arg("website")
+        .env_clear()
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let req = json!({"site":site,"frame":account.trim()});
+    input.write_all(format!("{req}\n").as_bytes()).await?;
+    let out = tokio::time::timeout(Duration::from_secs(42), child.wait_with_output()).await??;
+    let response: V = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    Ok(match text(&response, "result") {
+        "selected" => "google_selected",
+        "pressed" => "awaiting_google",
+        "account_button_unconfirmed" => "account_button_unconfirmed",
+        "access_unavailable" => "access_unavailable",
+        _ => "frame_unavailable",
+    })
+}
+
 async fn visit(
     channel: Channel,
     site: &str,
@@ -229,7 +266,7 @@ async fn visit(
     let result = request(
         &channel,
         "tabs.create",
-        json!({"url":format!("https://{site}/"),"active":false}),
+        json!({"url":format!("https://{site}/"),"active":false,"group":"vault"}),
     )
     .await?;
     let id = result["id"].as_u64().context("Missing tab")?;
@@ -240,16 +277,26 @@ async fn visit(
     let login = ["sign in", "log in", "登录", "登入"];
     let methods = ["Continue with ", "Sign in with ", "Log in with "]
         .map(|prefix| format!("{prefix}{provider}"));
-    for _ in 0..18 {
-        tokio::time::sleep(Duration::from_millis(850)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    let mut interval = 100;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(interval)).await;
+        interval = (interval + 100).min(650);
         let meta = request(&tab.0, "tab.attach", json!({"tabId":id})).await?;
         let url = text(&meta, "url");
+        if url.is_empty() || url == "about:blank" {
+            continue;
+        }
         if !origin(url, site) {
             return Ok(if origin(url, "accounts.google.com") {
                 "google_verification"
             } else {
                 "outside_site"
             });
+        }
+
+        if meta["status"] == "loading" {
+            continue;
         }
         let page = request(&tab.0, "tab.fastSnapshot", json!({"tabId":id})).await?;
         if !origin(text(&page, "url"), site) {
@@ -269,19 +316,60 @@ async fn visit(
         let entry = control(&page, &login);
         if entry.is_none() && account_controls(&page, site) {
             tab.finish().await?;
-            return Ok("account_controls");
+            return Ok(if last == "google_selected" {
+                "google_returned"
+            } else {
+                "account_controls"
+            });
         }
-        if entry.is_some() {
+        if entry.is_some() && !opened && !selected {
             last = "signed_out"
         }
         if selected || check_only {
             continue;
         }
+        if opened
+            && provider == "Google"
+            && page["frames"]["visible"].as_array().is_some_and(|frames| {
+                frames
+                    .iter()
+                    .any(|f| f["title"] == "Sign in with Google Button")
+            })
+        {
+            last = google_frame(&tab, site).await?;
+            if !matches!(last, "awaiting_google" | "google_selected") {
+                return Ok(last);
+            }
+            selected = true;
+            continue;
+        }
         let method = control(&page, &[&methods[0], &methods[1], &methods[2]]);
+        if method.is_some() && provider == "Google" {
+            let account =
+                fs::read_to_string(home().join("website-google-account")).unwrap_or_default();
+            if !account.trim().is_empty() {
+                let identity = Box::pin(visit(
+                    tab.0.clone(),
+                    "myaccount.google.com",
+                    "",
+                    true,
+                    Some(account.trim()),
+                ))
+                .await?;
+                if identity != "google_account_matched" {
+                    return Ok(identity);
+                }
+            }
+        }
         let target = if let Some(m) = method {
             selected = true;
             m
         } else if let Some(button) = entry.filter(|_| !opened) {
+            if meta["active"] != true {
+                request(&tab.0, "tab.activate", json!({"tabId":id})).await?;
+                continue;
+            }
+            interval = 120;
             opened = true;
             button
         } else {
@@ -312,31 +400,7 @@ pub async fn sign_in(site: &str, provider: &str) -> Result<&'static str> {
         .clone()
         .filter(|s| !s.is_closed())
         .context("Chrome is not connected to Shun")?;
-    let account = fs::read_to_string(home().join("website-google-account")).unwrap_or_default();
-    let verify_google = provider.eq_ignore_ascii_case("google") && !account.trim().is_empty();
-    if verify_google {
-        let identity = visit(
-            channel.clone(),
-            "myaccount.google.com",
-            "",
-            true,
-            Some(account.trim()),
-        )
-        .await?;
-        if identity != "google_account_matched" {
-            return Ok(identity);
-        }
-    }
-    let step = visit(channel.clone(), site, provider, false, None).await?;
-    if step != "account_controls" {
-        return Ok(step);
-    }
-    let confirmed = visit(channel, site, provider, true, None).await?;
-    Ok(if confirmed == "account_controls" && verify_google {
-        "google_and_site_session"
-    } else {
-        confirmed
-    })
+    visit(channel, site, provider, false, None).await
 }
 #[test]
 fn login_origin_and_controls() {
@@ -376,9 +440,9 @@ async fn signed_out_site_uses_saved_method_once_then_closes_owned_tab() {
                     assert_eq!(params["active"], false);
                     json!({"id":42})
                 }
-                "tab.attach" => json!({"url":"https://example.org/"}),
+                "tab.attach" => json!({"url":"https://example.org/","active":true}),
                 "tab.fastSnapshot" => {
-                    let name = ["Sign in", "Continue with Google", "Log out"][actions.len()];
+                    let name = ["Sign in", "Continue with Apple", "Log out"][actions.len()];
                     json!({"url":"https://example.org/", "elements":[{"id":1,"role":"button","name":name,"fingerprint":"test"}]})
                 }
                 "tab.fastAct" => {
@@ -399,10 +463,10 @@ async fn signed_out_site_uses_saved_method_once_then_closes_owned_tab() {
         panic!("Tab never released")
     });
     assert_eq!(
-        visit(tx, "example.org", "Google", false, None)
+        visit(tx, "example.org", "Apple", false, None)
             .await
             .unwrap(),
         "account_controls"
     );
-    assert_eq!(bridge.await.unwrap(), ["Sign in", "Continue with Google"]);
+    assert_eq!(bridge.await.unwrap(), ["Sign in", "Continue with Apple"]);
 }

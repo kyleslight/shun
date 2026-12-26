@@ -632,7 +632,7 @@ export class ChromeBrowserService {
 
   async open(taskId: string, runId: string, urlValue: unknown, active = false) {
     const url = browserUseUrl(urlValue)
-    const tab = await this.#call('tabs.create', { url, active: Boolean(active) }) as ChromeTab
+    const tab = await this.#call('tabs.create', { url, active: Boolean(active), group: 'task:' + taskId }) as ChromeTab
     const claimed = await this.claim(taskId, runId, tab.id, true)
     const session = this.#sessions.get(claimed.id)!
     await this.#update(session, { url: String(tab.url || url), title: String(tab.title || session.title), updatedAt: Date.now() })
@@ -926,14 +926,13 @@ export class ChromeBrowserService {
   /**
    A task that is over releases its tabs instead of suspending them: the debugger
    comes off the tab, so Chrome's "…is debugging this browser" bar — which takes
-   height from the page — goes with it, and the tab, which stays open, is the
-   person's again. A session that is mid-step ('attached') is never touched here.
+   height from the page — goes with it, and only tabs created by the task close. A session that is mid-step ('attached') is never touched here.
    */
   async releaseTask(taskId: string) {
     await this.#ready
     const settled = [...this.#sessions.values()].filter(item => item.taskId === taskId && (item.state === 'suspended' || item.state === 'error'))
     if (!settled.length) return 0
-    await this.#releaseSessions(settled)
+    await this.#releaseSessions(settled, 'released', true)
     return settled.length
   }
 
@@ -943,11 +942,11 @@ export class ChromeBrowserService {
     await this.#releaseSessions(active)
   }
 
-  async #releaseSessions(active: BrowserSession[], nextState: 'suspended' | 'released' = 'released') {
+  async #releaseSessions(active: BrowserSession[], nextState: 'suspended' | 'released' = 'released', closeOwned = false) {
     // Suspending detaches the debugger between two steps of the same work; the tab is still this
     // task's, so the extension must keep what it placed on the page (the tab mark, the pointer)
     // instead of returning it after every single action.
-    if (this.#socket?.readyState === WebSocket.OPEN) await Promise.allSettled(active.map(item => this.#call('tab.release', { tabId: item.tabId, closeTab: false, keepMarks: nextState === 'suspended' })))
+    if (this.#socket?.readyState === WebSocket.OPEN) await Promise.allSettled(active.map(item => this.#call('tab.release', { tabId: item.tabId, closeTab: closeOwned && item.owned, keepMarks: nextState === 'suspended' })))
     for (const session of active) {
       session.state = nextState
       session.updatedAt = Date.now()

@@ -344,11 +344,33 @@ async function dispatch(method, params) {
   return runRequest(method, params)
 }
 
+// Only group tabs created by Shun. A user tab attached to a task stays put.
+const taskTabs = new Map()
+let grouping = Promise.resolve()
+async function createTaskTab(params) {
+  const tab = await tabsCreate({ url: checkedUrl(params.url), active: Boolean(params.active) })
+  const key = String(params.group || 'shun')
+  const group = async () => {
+    if (!chrome.tabs.group) return
+    const peer = [...taskTabs.values()].find(item => item.key === key && item.windowId === tab.windowId)
+    const options = { tabIds: [tab.id] }
+    if (peer) options.groupId = peer.groupId
+    const groupId = await callbackCall(chrome.tabs, 'group', options)
+    taskTabs.set(tab.id, { key, groupId, windowId: tab.windowId })
+    if (!peer && chrome.tabGroups?.update) {
+      await callbackCall(chrome.tabGroups, 'update', groupId, { title: key === 'vault' ? 'Shun Vault' : 'Shun', color: 'purple' })
+    }
+  }
+  grouping = grouping.then(group).catch(() => {})
+  await grouping
+  return tabInfo(tab)
+}
+
 async function runRequest(method, params) {
   if (params?.stableRefs === true) stablePageTabs.add(checkedTabId(params.tabId))
   switch (method) {
     case 'tabs.list': return (await tabsQuery({})).map(tabInfo).filter(tab => tab.id && /^https?:\/\//i.test(tab.url || ''))
-    case 'tabs.create': return tabInfo(await tabsCreate({ url: checkedUrl(params.url), active: Boolean(params.active) }))
+    case 'tabs.create': return createTaskTab(params)
     case 'tab.attach': {
       // Claim a browser resource without waiting on its renderer. Discarded or
       // blocked documents can still be selected for an authorized native step.
@@ -1235,6 +1257,7 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
 })
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  taskTabs.delete(tabId)
   attachedTabs.delete(tabId)
   diagnostics.delete(tabId)
   send({ type: 'event', event: 'tab.closed', params: { tabId } })

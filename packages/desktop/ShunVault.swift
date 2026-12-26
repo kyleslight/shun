@@ -429,6 +429,90 @@ private enum WebsiteLogin {
         return opened ? "method_unavailable" : "unconfirmed"
     }
 
+    // Chrome presents the account chooser outside the document. Never
+    // search page content for buttons that imitate the browser's chooser.
+    static func chooseGoogleAccount(_ app: AXUIElement, site:String, account:String) -> String {
+        let relyingParty = site == "studio.tripo3d.ai" ? "tripo3d.ai" : site
+        let title = "Sign in to " + relyingParty + " with google.com"
+        let until = Date().addingTimeInterval(9)
+        repeat {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.2))
+            if cancelled { return "cancelled" }
+            let windows = attribute(app,"AXWindows") as? [AXUIElement] ?? []
+            var candidates = windows
+            if let win = attribute(app,"AXFocusedWindow"), CFGetTypeID(win)==AXUIElementGetTypeID() {
+                candidates.insert(win as! AXUIElement,at:0)
+            }
+            guard let dialog = candidates.first(where:{ attribute($0,"AXTitle") as? String == title }) else { continue }
+            var buttons = [AXUIElement]()
+            var chooser = false, page = false
+            func walk(_ node:AXUIElement,_ depth:Int) {
+                guard depth < 12 else {return}
+                let role = attribute(node,"AXRole") as? String
+                if role == "AXWebArea" { page = true; return }
+                if role == "AXButton" || role == "AXStaticText" {
+                    let labels = ["AXTitle","AXDescription","AXValue"].compactMap {attribute(node,$0) as? String}
+                    if labels.contains("Choose an account to continue") { chooser = true }
+                    if role == "AXButton", labels.contains(where: { $0.lowercased().split(whereSeparator: { $0.isWhitespace }).last.map(String.init) == account }) {
+                        buttons.append(node)
+                    }
+                    return
+                }
+                for child in attribute(node,"AXChildren") as? [AXUIElement] ?? [] {walk(child,depth+1)}
+            }
+            walk(dialog,0)
+            guard !page, chooser, buttons.count == 1 else {continue}
+            guard !cancelled, AXUIElementPerformAction(buttons[0],kAXPressAction as CFString) == .success else {return "press_unsupported"}
+            RunLoop.main.run(until:Date().addingTimeInterval(0.65))
+            return "selected"
+        } while Date() < until
+        return "pressed"
+    }
+
+    // A personalized Google button lives in a separate origin. Only press
+    // the account the user selected, inside Google's own button document.
+    static func googleFrame(_ app: AXUIElement, site:String, account:String) -> String {
+        guard AXIsProcessTrusted(), !account.isEmpty else { return "access_unavailable" }
+        AXUIElementSetMessagingTimeout(app,1)
+        for name in ["AXEnhancedUserInterface","AXManualAccessibility"] {
+            AXUIElementSetAttributeValue(app,name as CFString,kCFBooleanTrue)
+        }
+        for _ in 0..<8 {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+            guard !cancelled else { return "cancelled" }
+            guard let win = attribute(app,"AXFocusedWindow"), CFGetTypeID(win)==AXUIElementGetTypeID(),
+                  let root = webArea(win as! AXUIElement,host:site) else { continue }
+            var budget = 1400
+            func find(_ node:AXUIElement,_ frame:Bool,_ depth:Int) -> AXUIElement? {
+                guard budget > 0, depth < 32 else { return nil }
+                budget -= 1
+                let role = attribute(node,"AXRole") as? String
+                var google = frame
+                if depth > 0 && role == "AXWebArea" {
+                    guard !frame, let url = attribute(node,"AXURL") as? URL,
+                          url.scheme == "https",url.host == "accounts.google.com",
+                          (url.port ?? 443)==443,url.path == "/gsi/button" else { return nil }
+                    google = true
+                }
+                if google && role == "AXButton" {
+                    let labels = ["AXTitle","AXDescription"].compactMap {attribute(node,$0) as? String}
+                    if labels.contains(where: { $0.lowercased().components(separatedBy: CharacterSet(charactersIn:" ,()\n")).contains(where: { $0 == account || $0 == account+"." }) }) { return node }
+                }
+                if ["AXImage","AXStaticText","AXTextField"].contains(role ?? "") { return nil }
+                for child in (attribute(node,"AXChildren") as? [AXUIElement] ?? []).reversed() {
+                    if let hit = find(child,google,depth+1) { return hit }
+                }
+                return nil
+            }
+            if let target = find(root,false,0) {
+                let press = AXUIElementPerformAction(target,kAXPressAction as CFString)
+                guard press == .success || press == .cannotComplete else { return "press_unsupported" }
+                return chooseGoogleAccount(app,site:site,account:account)
+            }
+        }
+        return "account_button_unconfirmed"
+    }
+
     static func open(_ args:Fields) throws {
         guard let host = args["site"]?.lowercased(), host.utf8.count <= 253,
               host.range(of:#"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}\z"#,options:.regularExpression) != nil
@@ -470,7 +554,7 @@ private enum WebsiteLogin {
                 return
             }
         }
-        if args["session"] == "current" {
+        if args["session"] == "current" && args["frame"] == nil {
             if changed { sites[host] = provider; try save(sites) }
             sendEvent(["result":"current","site":host,"provider":provider])
             return
@@ -482,6 +566,13 @@ private enum WebsiteLogin {
         guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == 0, let code,
               SecRequirementCreateWithString(rule as CFString, [], &requirement) == 0,
               SecStaticCodeCheckValidity(code, [], requirement) == 0 else { throw VaultError.unavailable }
+        if let account = args["frame"] {
+            guard !changed,provider=="Google" else { throw VaultError.unavailable }
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier:"com.google.Chrome").filter { $0.bundleURL?.standardizedFileURL == bundle.standardizedFileURL }
+            guard apps.count == 1, let chrome = apps.first else { throw VaultError.unavailable }
+            sendEvent(["result":googleFrame(AXUIElementCreateApplication(chrome.processIdentifier),site:host,account:account.lowercased())])
+            return
+        }
         let profile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Shun/Vault/Website Browser")
         try FileManager.default.createDirectory(at:profile,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         let lock = profile.appendingPathComponent("SingletonLock")

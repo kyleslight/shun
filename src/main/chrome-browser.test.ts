@@ -345,6 +345,7 @@ test('Chrome bridge owns claimed tabs per task, persists latest evidence, and re
   const service = new ChromeBrowserService(join(root, 'sessions.json'), { ports: [0] })
   let client: WebSocket | undefined
   const methods: string[] = []
+  const closedTabs: number[] = []
   let discarded = false
   try {
     const port = await service.start()
@@ -353,6 +354,7 @@ test('Chrome bridge owns claimed tabs per task, persists latest evidence, and re
       const request = JSON.parse(raw.toString())
       if (!request.id) return
       methods.push(request.method)
+      if (request.method === 'tab.release' && request.params.closeTab) closedTabs.push(request.params.tabId)
       const tab = { id: Number(request.params?.tabId || 42), title: 'Example', url: request.params?.url || 'https://example.com/', active: true, windowId: 7, discarded, status: discarded ? 'unloaded' : 'complete' }
       const result = request.method === 'tabs.list' ? [tab]
         : request.method === 'tab.snapshot' ? { tab, readyState: 'complete', text: 'Current page', nodes: [{ ref: '91', role: 'link', name: 'Docs' }], console: [], pageErrors: [], ...(request.params.screenshot ? { screenshot: Buffer.from('png').toString('base64') } : {}) }
@@ -439,6 +441,12 @@ test('Chrome bridge owns claimed tabs per task, persists latest evidence, and re
     assert.equal((await service.list('task-a')).length, 0)
     assert.deepEqual(methods.slice(detached), ['tab.release'])
     assert.equal(await service.releaseTask('task-a'), 0, 'a released task has nothing left to release')
+    assert.deepEqual(closedTabs, [], 'user tabs remain open')
+    await service.open('grouped', 'run', 'https://example.com/')
+    await service.releaseRun('grouped', 'run')
+    assert.deepEqual(closedTabs, [], 'between-step release keeps task tabs available')
+    await service.releaseTask('grouped')
+    assert.deepEqual(closedTabs, [42], 'completion closes the created tab')
     const popup = await service.claim('popup-owner', 'popup-run', 45)
     client.send(JSON.stringify({ type: 'event', event: 'tab.closed', params: { tabId: 45 } }))
     const closeDeadline = Date.now() + 1_000

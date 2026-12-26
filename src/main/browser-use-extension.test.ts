@@ -32,6 +32,8 @@ function startExtension(options: { onCommand?: (method: string, params: any) => 
   const state = {
     // A loopback port with a listening bridge accepts a connection even when the
     // desktop bridge is wedged, which is exactly the case that used to be opaque.
+    groups: [] as Array<{ tabIds:number[], groupId?:number }>,
+    titles: [] as string[],
     listening: true,
     openDelay: 0,
     hanging: false,
@@ -153,7 +155,10 @@ function startExtension(options: { onCommand?: (method: string, params: any) => 
         : method === 'pageObserve' && options.pageObservation ? options.pageObservation()
         : { ...fastObservation, url: 'https://example.test/', elements: fastObservation.elements } }]
     } },
+    tabGroups: { update: (_id:number, props:any, cb:()=>void) => {state.titles.push(props.title); cb()} },
     tabs: {
+      create: (props:any, cb:(tab:unknown)=>void) => cb({ ...props, id: state.groups.length+100, windowId:1 }),
+      group: (props:any, cb:(id:number)=>void) => {state.groups.push(props); cb(props.groupId ?? state.groups.length)},
       remove: (tabId: number) => { state.removedTabs.push(tabId) },
       get: (tabId: number, callback: (tab: unknown) => void) => callback({ id: tabId, title: 'Settings', url: 'https://example.test/', windowId: 1, ...options.tab }),
       update: (tabId: number, props: any, callback: (tab: unknown) => void) => {
@@ -1240,4 +1245,19 @@ test('a missing observer is installed before starting the input deadline and war
   assert.equal(extension.state.pageCalls.filter(call => call.files).length, 1)
   assert.equal(mutations, 2)
   assert.equal(extension.state.selectedTabs.length, 0)
+})
+
+test('new tabs share a group only within their own task and leave user tabs alone', async t => {
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_700_000_000_000 })
+  t.after(() => mock.timers.reset())
+  const ext = startExtension()
+  settle(0)
+  for (const [index, group] of ['vault','task:a','task:a','task:b'].entries()) {
+    const answer = await ext.request(String(index), 'tabs.create', {url:'https://example.test/', active:false, group})
+    assert.equal(answer.result.active, false)
+  }
+  assert.deepEqual(ext.state.groups.map(g => g.groupId), [undefined,undefined,2,undefined])
+  assert.deepEqual(ext.state.titles,['Shun Vault','Shun','Shun'])
+  assert.deepEqual(ext.state.selectedTabs,[])
+  assert.deepEqual(ext.state.focusedWindows,[])
 })

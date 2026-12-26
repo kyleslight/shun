@@ -369,9 +369,19 @@ pub async fn website(args: &V) -> Result<String> {
             "current" if current => {
                 drop(pending);
                 set_status("website_received");
-                let step=browser::sign_in(text(&info,"site"),text(&info,"provider")).await?;
-                set_status(if matches!(step,"google_and_site_session"|"account_controls") {"website_confirmed"} else {"website_attention"});
-                return Ok(format!("Website session check: {step}. google_and_site_session means the chosen Google account matched and the site showed account controls on both visits after closing and reopening its tab. account_controls means only site session evidence on both visits. Neither proves a new OAuth grant or which identity the site linked. Other results are unverified. Do not repeat, open another window or ask for credentials."))
+                let step = browser::sign_in(text(&info,"site"), text(&info,"provider"))
+                    .await.unwrap_or("unconfirmed");
+                let confirmed = matches!(step, "google_returned" | "account_controls");
+                set_status(if confirmed { "website_confirmed" } else { "website_attention" });
+                let detail = match step {
+                    "google_returned" => "Signed back in through Google with the selected account. The site confirmed sign-in.",
+                    "account_controls" => "The website shows signed-in controls. The account identity was not verified.",
+                    "method_unavailable" | "account_button_unconfirmed" => "The saved sign-in method is still remembered. The matching button could not be confirmed on this page.",
+                    "google_verification" | "google_account_unconfirmed" => "The selected Google account could not be confirmed.",
+                    "awaiting_google" | "awaiting_site" => "Sign-in started, but the website has not yet confirmed it.",
+                    _ => "Website sign-in could not be confirmed.",
+                };
+                return Ok(format!("{detail} Report the outcome briefly in the user's language. Do not speculate about causes, ask for credentials or manual desktop actions, retry, or open another window."));
             }
             "launched" => return Ok(format!("Chrome launched for {}. Preferred sign-in method: {}. Step: {}. Sign-in is unverified. Never ask for secrets in chat or retry a sign-in that has started.",text(&info,"site"),text(&info,"provider"),text(&info,"step"))),
             _ => bail!("Website sign-in unavailable"),
