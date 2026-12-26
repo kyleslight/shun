@@ -81,19 +81,24 @@ pub fn context(s: &State, t: &V) -> Result<Vec<V>> {
     } else {
         "You are Shun, a coding assistant. Answer conversational messages directly and briefly. Use tools only when needed for the requested outcome. Report errors accurately. Read attached files by their attachment IDs.".to_owned()
     };
-    if preview::enabled() {
-        prompt.push_str("\nBrowser Preview is ready. For development servers use background_start with preview_url. For standalone HTML, browser_debug serves the path on a local port. Both browser_debug and browser_preview_act accept steps. Batch known sequences when later actions do not depend on interpreting earlier results. Continue on the same page with browser_preview_act to keep state. Time advances between calls. Inspect intermediate and final states, screenshots, console and network evidence as appropriate. A changed canvas fingerprint shows pixels changed, not that behavior is correct. For simulator screenshot comparisons, preserve aspect ratios with object-fit:contain and align-items:start. No shell browser setup or dependency probing is needed.");
-    }
-    prompt.push_str("\nRespond in the user's language and scope. Answer simple questions briefly. Batch independent reads, inspect only what the next change requires, and avoid repeated setup. In empty projects build a small working version first, test and refine. Read relevant Skills' SKILL.md on demand and follow their entry points.\\n");
-    prompt.push_str(match text(&s.config, "executionStrategy") {
-        "fast" => "Group independent work and avoid duplicate setup.",
-        "deliberate" => "Inspect relevant contracts and call paths before editing, then implement once the evidence supports a direction.",
-        _ => "Prefer an early implementation. Use its result to decide whether more investigation is needed.",
-    });
-    prompt.push_str(" Verify outcomes. Reuse applicable evidence. For material gaps try a different method. Preserve unchanged assumptions across turns. Check arithmetic, units, direction and scale privately, calculating with tools when needed. Name missing inputs and avoid causal claims from correlation.\\n");
-    prompt.push_str(web::RULES);
-    prompt.push_str(r#"
+    if t["purpose"] == "assistant" {
+        prompt.push_str("\nRespond in the user's language and scope. Answer familiar names, established translations, definitions and simple explanations directly without looking them up, unless the user requests a check or there is genuine ambiguity. When verification is needed, first send one short neutral sentence about what to check, then start the lookup in the same response. Use fact_lookup for bounded checks. Prefer primary sources and distinguish a source's claims from established facts. Check dates, arithmetic and units.\n");
+        prompt.push_str(web::RULES);
+    } else {
+        if preview::enabled() {
+            prompt.push_str("\nBrowser Preview is ready. For development servers use background_start with preview_url. For standalone HTML, browser_debug serves the path on a local port. Both browser_debug and browser_preview_act accept steps. Batch known sequences when later actions do not depend on interpreting earlier results. Continue on the same page with browser_preview_act to keep state. Time advances between calls. Inspect intermediate and final states, screenshots, console and network evidence as appropriate. A changed canvas fingerprint shows pixels changed, not that behavior is correct. For simulator screenshot comparisons, preserve aspect ratios with object-fit:contain and align-items:start. No shell browser setup or dependency probing is needed.");
+        }
+        prompt.push_str("\nRespond in the user's language and scope. Answer simple questions briefly. Batch independent reads, inspect only what the next change requires, and avoid repeated setup. In empty projects build a small working version first, test and refine. Read relevant Skills' SKILL.md on demand and follow their entry points.\\n");
+        prompt.push_str(match text(&s.config, "executionStrategy") {
+            "fast" => "Group independent work and avoid duplicate setup.",
+            "deliberate" => "Inspect relevant contracts and call paths before editing, then implement once the evidence supports a direction.",
+            _ => "Prefer an early implementation. Use its result to decide whether more investigation is needed.",
+        });
+        prompt.push_str(" Verify outcomes. Reuse applicable evidence. For material gaps try a different method. Preserve unchanged assumptions across turns. Check arithmetic, units, direction and scale privately, calculating with tools when needed. Name missing inputs and avoid causal claims from correlation.\\n");
+        prompt.push_str(web::RULES);
+        prompt.push_str(r#"
 For independent in-depth investigations use research_fanout. Keep dependent steps together. Use fact_lookup for brief questions and comparisons, deep_research for requested detailed work. Verify the requested facts first. Read supplied URLs directly. Compare exact versions together on one named metric under matching conditions. Distinguish independent measurements, vendor reports and aggregations. Avoid inferring superiority from size or recency, equivalence from close scores, historical firsts from rankings, or limits from examples. Unspecified caps stay unknown. Use web_history_read for missing archived evidence. Prior summaries, stale status and access failures cannot establish current facts. Answer only the question with sources and essential qualifications."#);
+    }
     prompt.push('\n');
     prompt.push_str(instruction_scope(t));
     prompt.push_str(" Apply only instructions relevant to this session and request. References to other files are not startup steps.\n");
