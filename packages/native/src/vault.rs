@@ -96,7 +96,7 @@ pub fn register_web(tools: &mut Vec<V>) {
     #[cfg(target_os = "macos")]
     tools.push(json!({"type":"function","function":{
         "name":"vault_website",
-        "description":"Open a site for requested federated sign-in using the same dedicated Chrome profile across visits. Use only the destination hostname, never a login or callback URL. Omit provider to reuse the saved method unless the user specifies one. Launch is not proof of sign-in. Check the visible site with desktop controls, use the chosen provider only if signed out, and let the user handle secrets and new consent.",
+        "description":"Open a site for requested federated sign-in using the same dedicated Chrome profile across visits. Use only the destination hostname, never a login or callback URL. Omit provider to reuse the saved method unless the user specifies one. Launch is not proof of sign-in. Vault attempts the login controls itself. Do not open additional windows, repeat the attempt, or direct the user to a Mac. Report only confirmed progress. Never request credentials in chat.",
         "parameters":{"type":"object","properties":{"site":{"type":"string","maxLength":253},"provider":{"enum":["Google","Apple","Microsoft","GitHub"],"type":"string"}},"required":["site"],"additionalProperties":false}
     }}));
     #[cfg(not(target_os = "macos"))]
@@ -187,7 +187,7 @@ fn set_status(state: &'static str) {
 pub fn status() -> Option<&'static str> {
     let (state, at) = (*STATUS.lock().unwrap())?;
     let ttl = match state {
-        "signed_in" | "created" | "failed" | "cancelled" | "expired" => 12,
+        "signed_in" | "created" | "failed" | "cancelled" | "expired" | "website_attention" | "website_cancelled" => 12,
         _ => 900,
     };
     (at.elapsed().as_secs() < ttl).then_some(state)
@@ -198,12 +198,14 @@ impl Drop for SessionStatus {
     fn drop(&mut self) {
         if !matches!(
             status(),
-            Some("signed_in" | "created" | "cancelled" | "expired")
+            Some("signed_in" | "created" | "cancelled" | "expired" | "website_cancelled" | "website_attention")
         ) {
             set_status("failed");
         }
     }
 }
+
+static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub async fn app_store_connect(args: &V) -> Result<String> {
     use std::process::Stdio;
@@ -218,7 +220,6 @@ pub async fn app_store_connect(args: &V) -> Result<String> {
             );
         }
     }
-    static ACTIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _session = ACTIVE.try_lock().context("Another Vault session is open")?;
     let mut child = tokio::process::Command::new(env::current_exe()?.with_file_name("ShunVault"))
         .arg("app-store-connect")
@@ -306,9 +307,10 @@ pub async fn app_store_connect(args: &V) -> Result<String> {
 
 pub async fn website(args: &V) -> Result<String> {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-    static OPEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _guard = OPEN.try_lock().context("A website sign-in is being opened")?;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let _guard = ACTIVE.try_lock().context("Another Vault session is open")?;
+    let _cleanup = SessionStatus;
+    set_status("website");
     let mut child = tokio::process::Command::new(env::current_exe()?.with_file_name("ShunVault"))
         .arg("website")
         .env_clear()
@@ -317,14 +319,47 @@ pub async fn website(args: &V) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    child.stdin.take().unwrap().write_all(format!("{args}\n").as_bytes()).await?;
-    let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()).await??;
-    ensure!(output.status.success(), "Could not open the website with Shun Vault");
-    let response: V = serde_json::from_slice(&output.stdout)?;
-    match text(&response, "result") {
-        "choose_provider" => Ok("No saved method. Ask which sign-in provider to use.".into()),
-        "cancelled" => bail!("Cancelled. Do not retry."),
-        "launched" => Ok(format!("Chrome launched for {}. Preferred sign-in method: {}. Check the visible website before reporting sign-in.", text(&response,"site"), text(&response,"provider"))),
-        _ => bail!("Website sign-in unavailable"),
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    input.write_all(format!("{args}\n").as_bytes()).await?;
+    let mut pending: Option<(Ticket, oneshot::Receiver<Option<String>>)> = None;
+    let deadline = tokio::time::sleep(Duration::from_secs(300));
+    tokio::pin!(deadline);
+    let mut asked = false;
+    loop {
+        let line = tokio::select! {
+            _ = &mut deadline => bail!("Website sign-in timed out. Do not retry."),
+            line = lines.next_line() => line?.context("Website sign-in unavailable")?,
+            reply = async { (&mut pending.as_mut().unwrap().1).await }, if pending.is_some() => {
+                pending = None;
+                let Some(sealed) = reply? else { set_status("website_cancelled"); bail!("Cancelled. Do not retry.") };
+                input.write_all(format!("{sealed}\n").as_bytes()).await?;
+                continue
+            }
+        };
+        let info: V = serde_json::from_str(&line)?;
+        match text(&info, "kind") {
+            "website" if !asked => {
+                asked = true;
+                pending = Some(begin(Some(info))?);
+                continue
+            }
+            "opened" => {
+                set_status("website_received");
+                pending = None;
+                continue
+            }
+            _ => {}
+        }
+        set_status(match text(&info,"result") {
+            "cancelled" => "website_cancelled",
+            _ => "website_attention",
+        });
+        match text(&info,"result") {
+            "choose_provider" => return Ok("No saved method. Ask which sign-in provider to use.".into()),
+            "cancelled" => bail!("Cancelled. Do not retry."),
+            "launched" => return Ok(format!("Chrome launched for {}. Preferred sign-in method: {}. Step: {}. Sign-in is unverified. Never ask for secrets in chat or retry a sign-in that has started.",text(&info,"site"),text(&info,"provider"),text(&info,"step"))),
+            _ => bail!("Website sign-in unavailable"),
+        }
     }
 }

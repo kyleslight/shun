@@ -232,6 +232,88 @@ private enum WebsiteLogin {
         }
     }
 
+    static func attribute(_ element:AXUIElement,_ key:String) -> CFTypeRef? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element,key as CFString,&value) == .success else { return nil }
+            return value
+        }
+
+    static func existingWindow(_ chrome:NSRunningApplication, site:String) -> Bool {
+        guard AXIsProcessTrusted() else { return false }
+        let app = AXUIElementCreateApplication(chrome.processIdentifier)
+        AXUIElementSetMessagingTimeout(app,1)
+        guard let windows = attribute(app,"AXWindows") as? [AXUIElement] else { return false }
+        for window in windows {
+            guard let document = attribute(window,"AXDocument") as? String,
+                  let url = URL(string:document), url.scheme == "https", url.host == site,
+                  (url.port ?? 443) == 443 else { continue }
+            if chrome.isHidden { chrome.unhide() }
+            return AXUIElementPerformAction(window,kAXRaiseAction as CFString) == .success
+        }
+        return false
+    }
+
+    // Inspect only the target site's visible controls. Never enter an identity
+    // provider's document or read input values, cookies, or callback URLs.
+    static func advance(_ pid:pid_t, site:String, provider:String) -> String {
+        guard AXIsProcessTrusted() else { return "access_unavailable" }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app,1)
+        for name in ["AXEnhancedUserInterface","AXManualAccessibility"] {
+            AXUIElementSetAttributeValue(app,name as CFString,kCFBooleanTrue)
+        }
+        let login = ["sign in","log in","login","登录","登入","注册或登录","登录/注册"]
+        let p = provider.lowercased()
+        let methods = ["continue with "+p, "sign in with "+p, "log in with "+p, "login with "+p,
+                       "使用"+p+"登录", "使用 "+p+" 登录", "通过 "+p+" 登录",p+" 登录"]
+        var opened = false
+        let deadline = Date().addingTimeInterval(35)
+        repeat {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.6))
+            guard let raw = attribute(app,"AXFocusedWindow"), CFGetTypeID(raw) == AXUIElementGetTypeID() else { continue }
+            let window = raw as! AXUIElement
+            var budget = 500
+            var entry:AXUIElement?, method:AXUIElement?
+            func walk(_ node:AXUIElement,_ inside:Bool,_ depth:Int) {
+                guard budget > 0, depth < 28, method == nil else { return }
+                budget -= 1
+                let role = attribute(node,"AXRole") as? String ?? ""
+                var allowed = inside
+                if role == "AXWebArea" {
+                    guard !inside, let url = attribute(node,"AXURL") as? URL,
+                          url.scheme == "https",url.host == site,(url.port ?? 443) == 443 else { return }
+                    allowed = true
+                }
+                if allowed && ["AXButton","AXLink","AXGroup","AXStaticText"].contains(role) {
+                    let labels = ["AXTitle","AXDescription"].compactMap { attribute(node,$0) as? String }
+                        .map { $0.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() }
+                    if labels.contains(where:methods.contains) {
+                        var actions:CFArray?
+                        if AXUIElementCopyActionNames(node,&actions) == .success,
+                           (actions as? [String])?.contains("AXPress") == true { method = node }
+                    } else if (role == "AXButton" || role == "AXLink"), labels.contains(where:login.contains), entry == nil {
+                        entry = node
+                    }
+                }
+                if ["AXTextField","AXTextArea","AXSecureTextField","AXStaticText","AXImage","AXToolbar","AXTabGroup"].contains(role) { return }
+                let children = attribute(node,"AXChildren") as? [AXUIElement] ?? []
+                if allowed && opened {
+                    for child in children.reversed() { walk(child,allowed,depth+1) }
+                } else {
+                    for child in children { walk(child,allowed,depth+1) }
+                }
+            }
+            walk(window,false,0)
+            if let method, AXUIElementPerformAction(method,kAXPressAction as CFString) == .success {
+                return "provider_selected"
+            }
+            if !opened, let entry, AXUIElementPerformAction(entry,kAXPressAction as CFString) == .success {
+                opened = true
+            }
+        } while Date() < deadline
+        return opened ? "method_unavailable" : "unconfirmed"
+    }
+
     static func open(_ args:Fields) throws {
         guard let host = args["site"]?.lowercased(), host.utf8.count <= 253,
               host.range(of:#"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}\z"#,options:.regularExpression) != nil
@@ -245,8 +327,24 @@ private enum WebsiteLogin {
         let changed = sites[host] != provider
         if changed {
             let title = tr("Use ","使用 ") + provider + tr(" for "," 登录 ") + host + "?"
-            let message = tr("Shun will remember this choice and open the site in a separate Chrome profile. Complete sign-in there.","Shun 会记住这个选择，并用独立的 Chrome 窗口打开网站。请在该窗口完成登录。")
-            guard prompt(title,message,[tr("Remember and open","记住并打开"),tr("Cancel","取消")]) == 0 else {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = tr("Shun will remember this choice for this website. Confirm here or on a paired iPhone.","Shun 会记住这个网站的登录方式。在这里或配对的 iPhone 上确认一次即可。")
+            alert.addButton(withTitle:tr("Remember and continue","记住并继续")).keyEquivalent = ""
+            alert.addButton(withTitle:tr("Cancel","取消")).keyEquivalent = "\u{1b}"
+            var decision:Bool?
+            VaultChallenge(service:host,purpose:provider,action:"sign_in_website").ask("website",options:[provider]) { answer in
+                guard decision == nil else { return }
+                decision = answer["approved"] == "yes"
+                app.stopModal()
+            }
+            app.activate(ignoringOtherApps:true)
+            let result = alert.runModal()
+            if decision == nil { decision = result == .alertFirstButtonReturn }
+            alert.window.orderOut(nil)
+            guard decision == true else {
                 sendEvent(["result":"cancelled"])
                 return
             }
@@ -262,7 +360,7 @@ private enum WebsiteLogin {
         try FileManager.default.createDirectory(at:profile,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         let browser = Process()
         browser.executableURL = bundle.appendingPathComponent("Contents/MacOS/Google Chrome")
-        browser.arguments = ["--user-data-dir="+profile.path,"--no-first-run","--no-default-browser-check","--disable-sync","--new-window","https://"+host+"/"]
+        browser.arguments = ["--user-data-dir="+profile.path,"--no-first-run","--no-default-browser-check","--disable-sync","https://"+host+"/"]
         browser.environment = ["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","TMPDIR":NSTemporaryDirectory()]
         browser.standardInput = FileHandle.nullDevice
         browser.standardOutput = FileHandle.nullDevice
@@ -270,23 +368,33 @@ private enum WebsiteLogin {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.activate(ignoringOtherApps:true)
-        try browser.run()
-        // A second Chrome launch forwards the URL to the process owning this
-        // profile and exits. Activating Chrome by bundle ID can select a different user.
         let lock = profile.appendingPathComponent("SingletonLock")
-        let deadline = Date().addingTimeInterval(12)
-        var foreground = false
-        repeat {
-            RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+        func owner() -> NSRunningApplication? {
             guard let owner = try? FileManager.default.destinationOfSymbolicLink(atPath:lock.path),
                   let suffix = owner.split(separator:"-").last, let pid = Int32(suffix),
                   let chrome = NSRunningApplication(processIdentifier:pid),
                   chrome.bundleURL?.standardizedFileURL.path == bundle.standardizedFileURL.path,
-                  chrome.isFinishedLaunching else { continue }
+                  chrome.isFinishedLaunching else { return nil }
+            return chrome
+        }
+        if let chrome = owner(), existingWindow(chrome,site:host) {
+            if chrome.isHidden { chrome.unhide() }
+        } else {
+            try browser.run()
+        }
+        // A second Chrome launch forwards the URL to the process owning this
+        // profile and exits. Activating Chrome by bundle ID can select a different user.
+        let deadline = Date().addingTimeInterval(12)
+        var foreground = false
+        var ownerPID:pid_t = 0
+        repeat {
+            RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+            guard let chrome = owner() else { continue }
             if chrome.isHidden { chrome.unhide() }
             if #available(macOS 14.0, *) { app.yieldActivation(to:chrome) }
             chrome.activate(options:[.activateAllWindows,.activateIgnoringOtherApps])
             RunLoop.main.run(until:Date().addingTimeInterval(0.25))
+            ownerPID = chrome.processIdentifier
             foreground = chrome.isActive
         } while !foreground && Date() < deadline
         guard foreground else {
@@ -294,7 +402,9 @@ private enum WebsiteLogin {
             return
         }
         if changed { sites[host] = provider; try save(sites) }
-        sendEvent(["result":"launched","site":host,"provider":provider])
+        sendEvent(["kind":"opened"])
+        let step = advance(ownerPID,site:host,provider:provider)
+        sendEvent(["result":"launched","site":host,"provider":provider,"step":step])
     }
 }
 
@@ -385,7 +495,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
     private var loginFrame: WKFrameInfo?
     private let status = NSTextField(wrappingLabelWithString:"")
     private let cover = NSView()
-    private lazy var takeover = NSButton(title:tr("Continue here instead","改用这台 Mac"),target:self,action:#selector(useMac))
+    private lazy var takeover = NSButton(title:tr("Continue on Mac","在 Mac 上继续"),target:self,action:#selector(useMac))
     private var phase = ""
 
     private func update(_ state: String, _ message: String) {
@@ -401,7 +511,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         account = ""; password = ""; save = false
         cover.isHidden = true
         takeover.isHidden = true
-        update("manual",tr("Continue on Apple’s page below. The iPhone request has closed.","请在下方 Apple 页面继续登录，手机请求已撤回。"))
+        update("manual",tr("Continue on Apple’s page below.","请在下方 Apple 页面继续登录。"))
         if let frame = loginFrame {
             web.evaluateJavaScript("window.stopVault?.()", in:frame, in:.defaultClient, completionHandler:nil)
         }
@@ -541,7 +651,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
                 if !account.isEmpty && !password.isEmpty {
                     deliver(["account":account,"password":password])
                 } else {
-                    update("login",tr("Enter your Apple Account and password in Shun on your iPhone.","请在 iPhone 的 Shun 中输入 Apple 账户和密码。"))
+                    update("login",tr("Sign in here or on your paired iPhone.","请在这台 Mac 或已配对的 iPhone 上登录。"))
                     channel.ask("login",detail:Self.identity) { response in
                         guard !self.manual && !self.authenticated else { return }
                         guard let user = response["account"], !user.isEmpty, let pass = response["password"], !pass.isEmpty else { exit(1) }
@@ -551,13 +661,13 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
                 }
             case "code":
                 guard tried.insert(kind).inserted else { busy = false; stalled(); return }
-                update("code",tr("Tap Allow on your trusted device. Enter the 6-digit code in Shun on your iPhone.","在受信任的设备上点「允许」，再到 iPhone 的 Shun 中输入 6 位验证码。"))
+                update("code",tr("Enter the 6-digit code here or on your paired iPhone.","请在这台 Mac 或已配对的 iPhone 上输入 6 位验证码。"))
                 channel.ask("code",detail:Self.identity) { response in
                     guard let code = response["code"], code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else { exit(1) }
                     deliver(["code":code])
                 }
             case "page":
-                update("page",tr("Choose an option in Shun on your iPhone.","请在 iPhone 的 Shun 中选择下一步。"))
+                update("page",tr("Choose how to proceed here or on your paired iPhone.","请在这台 Mac 或已配对的 iPhone 上选择下一步。"))
                 choose(info, deliver)
             default: busy = false
             }
