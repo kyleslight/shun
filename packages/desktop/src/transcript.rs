@@ -1389,45 +1389,29 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
             let viewer = view.clone();
             body = body.child(div().id(("drawing", n)).mt(px(5.)).w(px(360.)).max_w_full().h(px(360.))
                 .rounded(px(16.)).overflow_hidden().bg(rgb(0xffffff)).cursor_pointer()
-                .child(img(source.clone()).size_full().object_fit(ObjectFit::Contain))
+                .child(img(source.clone()).size_full().rounded(px(16.)).object_fit(ObjectFit::Contain))
                 .on_click(move |_, w, cx| {
                     viewer.update(cx, |s, cx| {
-                        s.open_vector(source.clone());
+                        s.open_vector(source.clone(), path.clone(), svg.clone());
                         s.panel_focus.focus(w, cx);
                         cx.notify()
                     });
                 }));
+            continue;
         }
         body = body.child(div().flex().mt(px(4.)).child(
             row(("document", n)).max_w_full()
-                .when(vector, |d| d.h(px(32.)).px(px(8.)).gap(px(6.)).text_size(px(12.))
-                    .child(if svg.is_some() { theme::tr("Save SVG", "保存 SVG") } else { theme::tr("Open SVG", "打开 SVG") })
-                    .child(icon!("chevron-right", 12.)))
-                .when(!vector, |d| d.w(px(316.)).h(px(64.)).rounded(px(16.))
+                .w(px(316.)).h(px(64.)).rounded(px(16.))
                     .bg(theme::color(0x242424)).px(px(13.))
                     .child(div().w(px(34.)).h(px(39.)).flex_none().rounded(px(8.)).bg(rgb(tint))
                         .text_color(rgb(0xffffff)).flex().items_center().justify_center().child(if site.is_some() { icon!("monitor", 20.) } else { icon!("file", 20.) }))
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().truncate().text_size(px(14.)).text_color(theme::color(0xe8e8e8)).child(name))
                         .child(div().truncate().text_size(px(11.)).child(ext)))
-                    .child(icon!("chevron-right", 13.)))
-                .on_click(move |_, window, cx| {
+                    .child(icon!("chevron-right", 13.))
+                .on_click(move |_, _, cx| {
                     if let Some(url) = &site {
                         cx.open_url(url);
-                    } else if let Some(xml) = &svg {
-                        use std::io::Write;
-                        let result = (|| -> std::io::Result<_> {
-                            let dir = std::env::home_dir().ok_or(std::io::ErrorKind::NotFound)?.join("Downloads");
-                            let mut file = tempfile::Builder::new().prefix("Illustration-").suffix(".svg").tempfile_in(dir)?;
-                            file.write_all(xml.as_bytes())?;
-                            Ok(file.keep()?.1)
-                        })();
-                        match result {
-                            Ok(path) => cx.reveal_path(&path),
-                            Err(_) => {
-                                let _ = window.prompt(PromptLevel::Warning, theme::tr("Could not save the SVG in Downloads.", "无法将 SVG 保存到下载文件夹。"), None, &[theme::tr("OK", "好")], cx);
-                            }
-                        }
                     } else {
                         cx.open_with_system(&path);
                     }

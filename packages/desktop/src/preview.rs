@@ -4,6 +4,7 @@ use std::path::PathBuf;
 pub struct Preview {
     path: PathBuf,
     vector: Option<ImageSource>,
+    drawing: Option<Arc<str>>,
     natural: (f32, f32),
     backdrop: Option<Arc<RenderImage>>,
     zoom: f32,
@@ -12,9 +13,10 @@ pub struct Preview {
     opened: Instant,
 }
 impl Desktop {
-    pub fn open_vector(&mut self, source: ImageSource) {
+    pub fn open_vector(&mut self, source: ImageSource, path: PathBuf, xml: Option<String>) {
         self.preview = Some(Preview {
-            path: PathBuf::new(),
+            path,
+            drawing: xml.map(Arc::from),
             vector: Some(source),
             natural: (1024., 1024.),
             backdrop: None,
@@ -29,6 +31,7 @@ impl Desktop {
         self.preview = Some(Preview {
             path: path.clone(),
             vector: None,
+            drawing: None,
             natural: (0., 0.),
             backdrop: None,
             zoom: 1.,
@@ -204,6 +207,23 @@ impl Preview {
                         ),
                 )
             })
+            .child({
+                let path = self.path.clone();
+                let drawing = self.drawing.clone();
+                div().id("download-image").absolute().top(px(14.)).right(px(54.))
+                    .size(px(32.)).rounded(px(10.)).flex().items_center().justify_center()
+                    .bg(rgba(0x00000059)).cursor_pointer().hover(|d| d.bg(rgba(0xffffff26)))
+                    .child(icon!("download", 16.).text_color(rgb(0xf3f3f3)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        match save_image(&path, drawing.as_deref()) {
+                            Ok(saved) => cx.reveal_path(&saved),
+                            Err(_) => {
+                                let _ = window.prompt(PromptLevel::Warning, theme::tr("Could not save the image in Downloads.", "无法将图片保存到下载文件夹。"), None, &[theme::tr("OK", "好")], cx);
+                            }
+                        }
+                    })
+            })
             .child(
                 div()
                     .absolute()
@@ -221,6 +241,29 @@ impl Preview {
             )
     }
 }
+fn save_image(path: &std::path::Path, drawing: Option<&str>) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let dir = std::env::home_dir().ok_or(std::io::ErrorKind::NotFound)?.join("Downloads");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Illustration");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("svg");
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    if let Some(xml) = drawing {
+        file.write_all(xml.as_bytes())?;
+    } else {
+        std::io::copy(&mut std::fs::File::open(path)?, &mut file)?;
+    }
+    for n in 0..1000 {
+        let name = if n == 0 { format!("{stem}.{ext}") } else { format!("{stem} ({n}).{ext}") };
+        let target = dir.join(name);
+        match file.persist_noclobber(&target) {
+            Ok(_) => return Ok(target),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => file = e.file,
+            Err(e) => return Err(e.error),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 #[::core::prelude::v1::test]
 fn preview_preserves_small_images_and_fits_both_axes() {
     assert_eq!(fit((214., 360.), 1440., 920.), (214., 360.));
