@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 pub struct Preview {
     path: PathBuf,
+    vector: Option<ImageSource>,
     natural: (f32, f32),
     backdrop: Option<Arc<RenderImage>>,
     zoom: f32,
@@ -11,10 +12,23 @@ pub struct Preview {
     opened: Instant,
 }
 impl Desktop {
+    pub fn open_vector(&mut self, source: ImageSource) {
+        self.preview = Some(Preview {
+            path: PathBuf::new(),
+            vector: Some(source),
+            natural: (1024., 1024.),
+            backdrop: None,
+            zoom: 1.,
+            offset: Default::default(),
+            drag: None,
+            opened: Instant::now(),
+        });
+    }
     pub fn open_preview(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let opened = Instant::now();
         self.preview = Some(Preview {
             path: path.clone(),
+            vector: None,
             natural: (0., 0.),
             backdrop: None,
             zoom: 1.,
@@ -155,7 +169,7 @@ impl Preview {
                         .id("image-content")
                         .absolute()
                         .left(origin.x)
-                        .on_mouse_down(MouseButton::Right, crate::preview::image_menu(self.path.clone()))
+                        .when(self.vector.is_none(), |d| d.on_mouse_down(MouseButton::Right, crate::preview::image_menu(self.path.clone())))
                         .top(origin.y)
                         .w(sz.width)
                         .h(sz.height)
@@ -183,7 +197,7 @@ impl Preview {
                             }),
                         )
                         .child(
-                            img(self.path.clone())
+                            img(self.vector.clone().unwrap_or_else(|| self.path.clone().into()))
                                 .w(sz.width)
                                 .h(sz.height)
                                 .object_fit(ObjectFit::Contain),

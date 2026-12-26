@@ -1347,6 +1347,7 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
         );
     }
     if !chat && !raw.is_empty() && turn["live"] != true {
+        let view = view.clone();
         actions = actions.child(
             row(("copy", index))
                 .h(px(25.))
@@ -1378,15 +1379,38 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
             _ if site.is_some() => 0x247c79,
             "PPTX" | "PPT" => 0xd85431, "PDF" => 0xd74348, "XLSX" | "XLS" => 0x198756, _ => 0x3975cb,
         };
+        let vector = ext == "SVG";
+        if vector {
+            let source: ImageSource = if let Some(xml) = &svg {
+                Arc::new(Image::from_bytes(ImageFormat::Svg, xml.as_bytes().to_vec())).into()
+            } else {
+                path.clone().into()
+            };
+            let viewer = view.clone();
+            body = body.child(div().id(("drawing", n)).mt(px(5.)).w(px(360.)).max_w_full().h(px(360.))
+                .rounded(px(16.)).overflow_hidden().bg(rgb(0xffffff)).cursor_pointer()
+                .child(img(source.clone()).size_full().object_fit(ObjectFit::Contain))
+                .on_click(move |_, w, cx| {
+                    viewer.update(cx, |s, cx| {
+                        s.open_vector(source.clone());
+                        s.panel_focus.focus(w, cx);
+                        cx.notify()
+                    });
+                }));
+        }
         body = body.child(div().flex().mt(px(4.)).child(
-            row(("document", n)).w(px(316.)).max_w_full().h(px(64.)).rounded(px(16.))
-                .bg(theme::color(0x242424)).px(px(13.))
-                .child(div().w(px(34.)).h(px(39.)).flex_none().rounded(px(8.)).bg(rgb(tint))
-                    .text_color(rgb(0xffffff)).flex().items_center().justify_center().child(if site.is_some() { icon!("monitor", 20.) } else { icon!("file", 20.) }))
-                .child(div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().truncate().text_size(px(14.)).text_color(theme::color(0xe8e8e8)).child(name))
-                    .child(div().truncate().text_size(px(11.)).child(ext)))
-                .child(icon!("chevron-right", 13.))
+            row(("document", n)).max_w_full()
+                .when(vector, |d| d.h(px(32.)).px(px(8.)).gap(px(6.)).text_size(px(12.))
+                    .child(if svg.is_some() { theme::tr("Save SVG", "保存 SVG") } else { theme::tr("Open SVG", "打开 SVG") })
+                    .child(icon!("chevron-right", 12.)))
+                .when(!vector, |d| d.w(px(316.)).h(px(64.)).rounded(px(16.))
+                    .bg(theme::color(0x242424)).px(px(13.))
+                    .child(div().w(px(34.)).h(px(39.)).flex_none().rounded(px(8.)).bg(rgb(tint))
+                        .text_color(rgb(0xffffff)).flex().items_center().justify_center().child(if site.is_some() { icon!("monitor", 20.) } else { icon!("file", 20.) }))
+                    .child(div().flex_1().min_w_0().flex().flex_col()
+                        .child(div().truncate().text_size(px(14.)).text_color(theme::color(0xe8e8e8)).child(name))
+                        .child(div().truncate().text_size(px(11.)).child(ext)))
+                    .child(icon!("chevron-right", 13.)))
                 .on_click(move |_, window, cx| {
                     if let Some(url) = &site {
                         cx.open_url(url);
