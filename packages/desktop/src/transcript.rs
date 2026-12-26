@@ -51,7 +51,12 @@ fn list_indent(items: &[Value], user: bool) -> f32 {
 }
 
 impl Desktop {
-    fn copy_content(&mut self, text: String, code: Option<(usize, usize)>, cx: &mut Context<Self>) {
+    pub(super) fn copy_content(
+        &mut self,
+        text: String,
+        code: Option<(usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.feedback.next = self.feedback.next.wrapping_add(1);
         let id = self.feedback.next;
@@ -210,6 +215,7 @@ fn collect_parts(blocks: &Value, out: &mut Vec<String>) {
 }
 
 struct Message<'a> {
+    chat: bool,
     user: bool,
     index: usize,
     part: usize,
@@ -237,7 +243,7 @@ impl Message<'_> {
                     / a["height"].as_f64().unwrap_or(9.).max(1.))
                     as f32;
                 let (width, height) = if multiple {
-                    (136., 104.)
+                    (136., 136.)
                 } else {
                     let width = (260. * ratio).round().clamp(1., 360.);
                     (width, width / ratio.max(0.001))
@@ -246,6 +252,7 @@ impl Message<'_> {
                 cards = cards.child(
                     div()
                         .id(("attachment", i))
+                        .on_mouse_down(MouseButton::Right, crate::preview::image_menu(path.clone()))
                         .w(px(width))
                         .max_w_full()
                         .h(px(height))
@@ -290,6 +297,11 @@ impl Message<'_> {
         let mut text = String::new();
         let mut highlights = vec![];
         let mut fonts = vec![];
+        let mut chips = Vec::new();
+        // Display-only padding. Selection and clipboard offsets use the original UTF-8 bytes.
+        let mut pads = Vec::new();
+        const PAD: &str = " ";
+
         let mut links = vec![];
         let mut urls = vec![];
         let i = self.index;
@@ -298,12 +310,29 @@ impl Message<'_> {
         let a = self.selection.start.min(self.selection.end);
         let b = self.selection.start.max(self.selection.end);
         for span in spans.as_array().into_iter().flatten() {
-            let offset = text.len();
-            text.push_str(span["text"].as_str().unwrap_or_default());
-            if offset == text.len() {
+            let value = span["text"].as_str().unwrap_or_default();
+            if value.is_empty() {
                 continue;
             }
+            let offset = text.len();
+            let logical = offset - pads.len() * PAD.len();
+            let code = span["code"] == true;
+            if code {
+                pads.push(text.len());
+                text.push_str(PAD);
+            }
+            text.push_str(value);
+            if code {
+                fonts.push((offset + PAD.len()..text.len(), "Menlo".into()));
+                pads.push(text.len());
+                text.push_str(PAD);
+                if !self.chat { chips.push(offset..text.len()); }
+            }
             let mut style = HighlightStyle::default();
+            if code && self.chat {
+                style.font_weight = Some(FontWeight(500.));
+                style.color = Some(theme::color(0xd5d5d5).into());
+            }
             if span["strong"] == true {
                 style.font_weight = Some(FontWeight(630.));
                 style.color = Some(crate::theme::color(0xeeeeee).into())
@@ -317,10 +346,6 @@ impl Message<'_> {
                     color: None,
                 })
             }
-            if span["code"] == true {
-                style.background_color = Some(crate::theme::color(0x292929).into());
-                fonts.push((offset..text.len(), "Menlo".into()))
-            }
             if let Some(href) = span["href"].as_str() {
                 links.push(offset..text.len());
                 urls.push(href.to_string());
@@ -331,6 +356,17 @@ impl Message<'_> {
                 });
             }
             let mut start = offset;
+            let display = |mut cut: (usize, usize, usize)| {
+                cut.2 = if cut.2 <= logical {
+                    offset
+                } else if cut.2 >= logical + value.len() {
+                    text.len()
+                } else {
+                    offset + if code { PAD.len() } else { 0 } + cut.2 - logical
+                };
+                cut
+            };
+            let (a, b) = (display(a), display(b));
             for cut in [a, b] {
                 if (i, j) == (cut.0, cut.1)
                     && cut.2 > start
@@ -355,6 +391,9 @@ impl Message<'_> {
             .with_font_family_overrides(fonts);
         let layout = styled.layout().clone();
         let down = layout.clone();
+        let paint = layout.clone();
+        let logical = move |at: usize| at - pads.partition_point(|&pad| pad < at) * PAD.len();
+        let press = logical.clone();
         let view = self.view.clone();
         let drag = view.clone();
         let link_view = view.clone();
@@ -363,7 +402,7 @@ impl Message<'_> {
             .min_w_0()
             .cursor_text()
             .on_mouse_down(MouseButton::Left, move |e, w, cx| {
-                let at = down.index_for_position(e.position).unwrap_or_else(|ix| ix);
+                let at = press(down.index_for_position(e.position).unwrap_or_else(|ix| ix));
                 view.update(cx, |s, cx| {
                     s.feed_focus.focus(w, cx);
 
@@ -374,7 +413,7 @@ impl Message<'_> {
                     };
                     if e.click_count >= 2 {
                         s.selection.start = (i, j, 0);
-                        s.selection.end = (i, j, down.text().len());
+                        s.selection.end = (i, j, press(down.text().len()));
                     }
 
                     cx.notify();
@@ -389,9 +428,58 @@ impl Message<'_> {
                     .unwrap_or_else(|ix| ix);
                 drag.update(cx, |s, cx| {
                     let sel = &mut s.selection;
-                    sel.end = (i, j, at);
+                    sel.end = (i, j, logical(at));
                     cx.notify()
                 })
+            })
+            .relative()
+            .when(!chips.is_empty(), |d| {
+                d.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, w, _| {
+                            let origin = paint.bounds().origin;
+                            let h = paint.line_height();
+                            let mut y = origin.y;
+                            let mut base = 0;
+                            for line in paint.line_layouts() {
+                                let raw = &line.unwrapped_layout;
+                                let mut start = 0;
+                                for end in line
+                                    .wrap_boundaries()
+                                    .iter()
+                                    .map(|b| raw.runs[b.run_ix].glyphs[b.glyph_ix].index)
+                                    .chain(std::iter::once(line.len()))
+                                {
+                                    for chip in &chips {
+                                        let l = chip.start.max(base + start);
+                                        let r = chip.end.min(base + end);
+                                        if l >= r {
+                                            continue;
+                                        }
+                                        let x = raw.x_for_index(l - base);
+                                        let width = raw.x_for_index(r - base) - x;
+                                        let rect = Bounds::new(
+                                            point(
+                                                origin.x + x - raw.x_for_index(start),
+                                                y + px(1.5),
+                                            ),
+                                            size(width, h - px(3.)),
+                                        );
+                                        w.paint_quad(
+                                            fill(rect, theme::color(0x292929)).corner_radii(px(5.)),
+                                        );
+                                    }
+                                    start = end;
+                                    y += h;
+                                }
+                                base += line.len() + 1;
+                            }
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
             })
             .child(
                 InteractiveText::new(id, styled).on_click(links, move |ix, w, cx| {
@@ -408,13 +496,17 @@ impl Message<'_> {
             .into_any_element()
     }
     fn blocks(&mut self, blocks: &Value) -> Div {
+        self.render_blocks(blocks.as_array().map(Vec::as_slice).unwrap_or_default(), 0)
+    }
+    fn render_blocks(&mut self, blocks: &[Value], base: usize) -> Div {
         let mut out = div()
             .flex()
             .flex_col()
             .min_w_0()
-            .when(!self.user, |d| d.w_full());
+            .when(!self.user && !self.chat, |d| d.w_full());
         let mut previous = 0_f32;
-        for (number, b) in blocks.as_array().into_iter().flatten().enumerate() {
+        for (offset, b) in blocks.iter().enumerate() {
+            let number = base + offset;
             let block = match b["kind"].as_str().unwrap_or_default() {
                 "activity" => {
                     let key = (self.index, number);
@@ -529,7 +621,7 @@ impl Message<'_> {
                             if let Some(lines) = tool["lines"].as_array().filter(|v| !v.is_empty())
                             {
                                 let mut batch = div().id(("research-batch", i)).min_w_0();
-                                for line in lines {
+                                for (line_index, line) in lines.iter().enumerate() {
                                     let (label, color) = match line["state"].as_str() {
                                         Some("done") => (theme::tr("Done", "完成"), 0x6fae82),
                                         Some("failed") => (theme::tr("Failed", "失败"), 0xc58962),
@@ -543,8 +635,13 @@ impl Message<'_> {
                                         div()
                                             .flex()
                                             .items_center()
+                                            .id(("research-line", line_index))
                                             .h(px(26.))
-                                            .pl(px(8.))
+                                            .px(px(8.))
+                                            .rounded(px(7.))
+                                            .when(expanded, |d| {
+                                                d.hover(|d| d.bg(theme::color(0x202020)))
+                                            })
                                             .gap(px(4.))
                                             .min_w_0()
                                             .text_size(px(12.5))
@@ -576,11 +673,9 @@ impl Message<'_> {
                                     );
                                 }
 
-                                group = group.child(batch.when(expanded, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|d| d.bg(theme::color(0x202020)))
-                                        .on_click(toggle)
-                                }));
+                                group = group.child(
+                                    batch.when(expanded, |d| d.cursor_pointer().on_click(toggle)),
+                                );
                             } else if expanded {
                                 let title = if shell {
                                     theme::tr(
@@ -857,7 +952,7 @@ impl Message<'_> {
                 "text" => (0., 0.),
                 _ => (0., if self.user { 0. } else { 9. }),
             };
-            let gap = if number == 0 { 0. } else { previous.max(top) };
+            let gap = if offset == 0 { 0. } else { previous.max(top) };
             previous = bottom;
             out = out.child(block.mt(px(gap)))
         }
@@ -865,10 +960,117 @@ impl Message<'_> {
     }
 }
 
+fn chat_bubble(user: bool) -> Div {
+    let surface = if user {
+        theme::tinted(theme::color(0x292929), 0.26)
+    } else {
+        theme::color(0x212121)
+    };
+    div()
+        .min_w_0()
+        .max_w(relative(if user { 0.78 } else { 0.86 }))
+        .text_size(px(14.))
+        .line_height(px(21.))
+        .text_color(theme::color(0xe8e8e8))
+        .rounded(px(18.))
+        .bg(surface)
+        .px(px(14.))
+        .py(px(8.))
+}
+
+fn message_menu(
+    body: Div,
+    state: &Desktop,
+    view: Entity<Desktop>,
+    index: usize,
+    start: usize,
+    end: usize,
+) -> Div {
+    #[cfg(feature = "visual-check")]
+    let body = body.when(index == 1 && start == 0, |d| {
+        d.relative().child(visual::measure(&visual::BUBBLE))
+    });
+    #[cfg(feature = "visual-check")]
+    let body = body.when(index == 3 && state.turns[index]["live"] == false, |d| {
+        d.relative().child(visual::measure(&visual::FINAL_REPLY))
+    });
+    let key = format!(
+        "{}:{}:{start}",
+        state.selected,
+        field(&state.turns[index], "id")
+    );
+    let auto = if start == 0 && state.turns[index]["role"] == "user" {
+        state.turns.get(index+1).and_then(|reply| {
+            reply["reaction"].as_str().map(str::to_owned)
+                .or_else(|| received(&state.turns, index).then(|| "👀".to_string()))
+        })
+    } else { None };
+    let body = body.when_some(state.ui.reactions.get(&key).or(auto.as_ref()), |d, emoji| {
+        let user = state.turns[index]["role"] == "user";
+        d.relative().mt(px(9.)).child(
+            div()
+                .absolute()
+                .top(px(-11.))
+                .when_else(user, |d| d.left(px(-9.)), |d| d.right(px(-9.)))
+                .rounded_full()
+                .size(px(25.))
+                .border_2()
+                .border_color(theme::color(0x141414))
+                .bg(theme::color(0x333333))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .child(emoji.clone()),
+        )
+    });
+    body.on_mouse_down(MouseButton::Right, move |e, _, cx| {
+        cx.stop_propagation();
+        view.update(cx, |s, cx| {
+            let Some(turn) = s.turns.get(index) else {
+                return;
+            };
+            let id = field(turn, "id");
+            let mut content = field(turn, "content");
+
+            if let Some(blocks) = turn["blocks"].as_array() {
+                if start != 0 || end < blocks.len() {
+                    if let Some(group) = blocks.get(start..end) {
+                        let mut parts = Vec::new();
+                        collect_parts(&Value::Array(group.to_vec()), &mut parts);
+                        content = parts.join("\n");
+                    }
+                }
+            }
+            if content.is_empty() {
+                return;
+            }
+            s.ui.anchor = e.position;
+            s.panel("message-actions", cx);
+            s.ui.data = json!({"id":id,"text":content,"reaction":key});
+        })
+    })
+}
+
+fn received(turns: &[Value], index: usize) -> bool {
+    let Some([user, reply]) = turns.get(index..) else {
+        return false;
+    };
+    user["role"] == "user"
+        && reply["role"] == "assistant"
+        && reply["live"] == true
+        && reply["requestSent"] == true
+        && reply["error"] != true
+        && reply["blocks"].as_array().is_none_or(Vec::is_empty)
+        && reply["content"].as_str().is_none_or(str::is_empty)
+}
+
 pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement {
     let state = view.read(cx);
     let turn = &state.turns[index];
+    let chat = state.personal();
     let mut msg = Message {
+        chat,
         user: turn["role"] == "user",
         index,
         part: 0,
@@ -905,7 +1107,7 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
                 .px(px(12.))
                 .text_color(crate::theme::color(0xe8e8e8))
         })
-        .when(!user, |d| d.w_full());
+        .when(!user && !chat, |d| d.w_full());
 
     let waiting = state.running && turn["waiting"] == "now";
     if !waiting
@@ -916,7 +1118,57 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
     {
         return div().w_full().h(px(1.)).into_any_element();
     }
-    if turn["blocks"].is_array() {
+    if chat && user {
+        body = chat_bubble(true).when(caption, |d| d.mt(px(4.)))
+            .when_some(turn["quote"].as_str(), |d, quote| {
+                d.flex().flex_col().gap(px(4.)).child(
+                    div().border_l_2().border_color(theme::color(0x999999)).pl(px(8.))
+                        .text_color(theme::color(0xcccccc)).text_size(px(13.)).line_height(px(19.))
+                        .max_h(px(38.)).overflow_hidden().child(quote.to_owned())
+                )
+            });
+    }
+    if chat && !user {
+        body = div().w_full().flex().flex_col().items_start().gap(px(5.));
+        let blocks = turn["blocks"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut start = 0;
+        while start < blocks.len() {
+            let activity = blocks[start]["kind"] == "activity";
+            let mut end = start + 1;
+            while end < blocks.len() && (blocks[end]["kind"] == "activity") == activity {
+                end += 1;
+            }
+            if !activity {
+                let group = msg.render_blocks(&blocks[start..end], start);
+                let bubble = chat_bubble(false)
+                    .when(turn["error"] == true, |d| d.max_w_full())
+                    .child(group);
+                body = body.child(message_menu(bubble, state, view.clone(), index, start, end));
+            }
+            start = end;
+        }
+        if blocks.is_empty()
+            && turn["taskCards"].as_array().is_none_or(Vec::is_empty)
+            && (!raw.is_empty() || turn["error"] == true)
+        {
+            let text = if raw.is_empty() {
+                theme::tr("Couldn’t reply", "回复失败").to_owned()
+            } else {
+                raw.clone()
+            };
+            body = body.child(message_menu(
+                chat_bubble(false).child(msg.inline(&json!([{"text":text}]))),
+                state,
+                view.clone(),
+                index,
+                0,
+                usize::MAX,
+            ));
+        }
+    } else if turn["blocks"].is_array() {
         body = body.child(msg.blocks(&turn["blocks"]));
     } else if !raw.is_empty() || turn["waiting"].is_null() {
         let content = if raw.is_empty() {
@@ -926,10 +1178,40 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
         };
         body = body.child(msg.inline(&json!([{"text":content}])));
     }
-    if waiting {
+    if chat && user && !raw.is_empty() {
+        body = message_menu(body, state, view.clone(), index, 0, usize::MAX);
+    }
+    if chat && !user && turn["live"] == true {
+        let tools = || turn["blocks"].as_array().into_iter().flatten().rev()
+            .flat_map(|b| b["tools"].as_array().into_iter().flatten().rev());
+        let tool = tools().find(|t| t["state"] == "running").or_else(|| tools().next());
+        let progress = tool.map(|t| &t["progress"]).unwrap_or(&Value::Null);
+        let target = field(progress, "progressTarget");
+        let count = field(progress, "progressCount");
+        let chinese = theme::chinese() || target.chars().any(|c| ('一'..='鿿').contains(&c));
+        let mut label = field(progress, if chinese { "progressZh" } else { "progressEn" });
+        if !target.is_empty() {
+            if !chinese || target.is_ascii() { label.push(' '); }
+            label.push_str(&target);
+        }
+        let status = div().flex().max_w_full().items_center().h(px(34.)).gap(px(9.))
+            .text_size(px(13.)).text_color(theme::color(0xd0d0d0))
+            .child(img(state.mark.clone()).size(px(22.)).flex_none())
+            .when_else(label.is_empty(), |d| d.child(motion::typing()), |d| {
+                d.child(div().flex().min_w_0().items_center().gap(px(8.))
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(!count.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).child(count)))
+                    .with_animation(("chat-progress",index), Animation::new(Duration::from_millis(2600)).repeat(),
+                        |line, t| line.opacity(0.86 + 0.14 * (t * std::f32::consts::TAU).cos())))
+            });
+        body = body.child(status);
+    } else if waiting {
         let phase = field(turn, "phase");
         let label = match phase.as_str() {
             "Generating changes" => theme::tr("Generating changes", "正在生成改动").to_owned(),
+            "Reconnecting to model" => {
+                theme::tr("Reconnecting to model", "正在重新连接模型").to_owned()
+            }
             "Preparing preview" => theme::tr("Preparing preview", "正在准备预览").to_owned(),
             "" | "Working" | "Thinking" => theme::tr("Thinking", "思考中").to_owned(),
             _ => phase.trim_end_matches('.').to_owned(),
@@ -982,13 +1264,65 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
                 .child(format!("{} {elapsed}", theme::tr("Worked for", "耗时"))),
         );
     }
+    let retry = !user
+        && turn["error"] == true
+        && turn["live"] != true
+        && index + 1 == state.turns.len()
+        && index > 0
+        && state.turns[index - 1]["role"] == "user"
+        && !state.running
+        && !state.pending.contains(&state.selected);
     let mut actions = div()
         .flex()
         .mt(px(6.))
         .h(px(25.))
-        .opacity(0.)
+        .opacity(if retry { 1. } else { 0. })
         .group_hover("message", |s| s.opacity(1.));
-    if !raw.is_empty() && turn["live"] != true {
+    if retry {
+        let owner = msg.view.clone();
+        let target = field(turn, "id");
+        let task = state.selected.clone();
+        actions = actions.child(
+            {
+                let button = row(("retry", index));
+                #[cfg(feature = "visual-check")]
+                let button = button.child(visual::measure(&visual::RETRY));
+                button
+            }
+            .h(px(25.))
+            .gap(px(5.))
+            .px(px(6.))
+            .text_size(px(11.))
+            .child(icon!("refresh-cw", 13.))
+            .when(!chat, |d| d.child(theme::tr("Retry", "重试")))
+            .on_click(move |_, _, cx| {
+                owner.update(cx, |s, cx| {
+                    if s.selected != task
+                        || s.running
+                        || !s.online
+                        || s.sequence.is_none()
+                        || !s
+                            .turns
+                            .last()
+                            .is_some_and(|t| t["id"] == target && t["error"] == true)
+                        || !s.pending.insert(task.clone())
+                    {
+                        return;
+                    }
+                    s.error.remove(&task);
+                    if s.tx
+                        .send(json!({"op":"retry","id":task,"target":target}))
+                        .is_err()
+                    {
+                        s.pending.remove(&task);
+                        s.error.insert(task.clone());
+                    }
+                    cx.notify();
+                })
+            }),
+        );
+    }
+    if !chat && !raw.is_empty() && turn["live"] != true {
         actions = actions.child(
             row(("copy", index))
                 .h(px(25.))
@@ -1002,39 +1336,47 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
                 }),
         );
     }
-    if let Some(id) = turn["updateTask"].as_str() {
-        let target = id.to_owned();
+    let targets = turn["taskCards"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| turn["updateTask"] != *id)
+        .chain(turn["updateTask"].as_str()).collect::<Vec<_>>();
+    for (n, id) in targets.iter().enumerate() {
         let owner = msg.view.clone();
+        let target = id.to_string();
+        let label = theme::tr("View task", "查看任务");
+        let title = if targets.len() == 1 { label.to_owned() } else {
+            state.tasks.iter().find(|t| t["id"] == *id)
+                .and_then(|t| t["title"].as_str()).map(str::to_owned)
+                .unwrap_or_else(|| format!("{label} {}", n + 1))
+        };
+        let button = row(("task-card", n));
+        #[cfg(feature = "visual-check")]
+        let button = button.child(visual::measure(&visual::CARD));
+        body = body.child(div().flex().child(
+            button.max_w_full().h(px(30.)).px(px(8.)).rounded(px(10.))
+                .text_size(px(12.)).text_color(theme::color(0xaaaaaa))
+                .child(icon!("message-circle", 14.))
+                .child(div().min_w_0().truncate().child(title))
+                .child(icon!("chevron-right", 12.))
+                .on_click(move |_, w, cx| {
+                    owner.update(cx, |s, cx| s.select(target.clone(), w, cx))
+                }),
+        ));
+    }
+    let actions = if chat && retry {
+        let arrow = actions.mt(px(0.)).flex_none();
         body = div()
             .w_full()
-            .my(px(12.))
-            .py(px(16.))
-            .px(px(20.))
-            .rounded(px(12.))
-            .bg(theme::color(0x1b1b1b))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .mb(px(10.))
-                    .text_color(theme::color(0x929292))
-                    .child(theme::tr("Update", "进展更新")),
-            )
-            .child(body)
-            .child(
-                div().flex().mt(px(8.)).child(
-                    div()
-                        .id("view-task")
-                        .text_size(px(12.))
-                        .text_color(theme::color(0x929292))
-                        .cursor_pointer()
-                        .hover(|d| d.text_color(theme::color(0xeeeeee)))
-                        .child(theme::tr("View task", "查看任务"))
-                        .on_click(move |_, w, cx| {
-                            owner.update(cx, |s, cx| s.select(target.clone(), w, cx))
-                        }),
-                ),
-            );
-    }
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(body.w_auto().min_w_0().flex_shrink(1.))
+            .child(arrow);
+        None
+    } else {
+        Some(actions)
+    };
+
     #[cfg(feature = "visual-check")]
     if index + 1 == state.turns.len() && std::env::args().any(|a| a == "--stream-check") {
         let dock = state.dock_height;
@@ -1088,13 +1430,30 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
                 } else {
                     0.
                 }))
-                .pb(px(if user { 9. } else { 28. }))
+                .pb(px(if chat {
+                    if state
+                        .turns
+                        .get(index + 1)
+                        .is_some_and(|t| t["role"] == turn["role"])
+                    {
+                        5.
+                    } else {
+                        16.
+                    }
+                } else if user {
+                    9.
+                } else {
+                    28.
+                }))
+                .when(chat, |d| d.items_start())
                 .when(user, |d| d.items_end())
                 .children(attachments.map(|cards| cards.when(user, |d| d.max_w(relative(0.76)))))
                 .when(show_body, |d| d.child(body))
                 .when(
-                    turn["updateTask"].is_null() && !field(turn, "content").is_empty(),
-                    |d| d.child(actions),
+                    !chat
+                        && turn["updateTask"].is_null()
+                        && (retry || !field(turn, "content").is_empty()),
+                    |d| d.children(actions),
                 ),
         )
         .into_any_element()
@@ -1125,4 +1484,19 @@ fn list_gutter_fits_the_widest_number_at_each_level() {
     assert_eq!(list_indent(&items[..2], false), 29.);
     assert_eq!(list_indent(&items, false), 38.);
     assert_eq!(list_indent(&[json!({"label":"•"})], true), 21.42);
+}
+
+#[::core::prelude::v1::test]
+fn receipt_only_until_the_latest_reply_starts() {
+    let mut turns = vec![json!({"role":"user","attachments":[{}]})];
+    assert!(!received(&turns, 0));
+    turns.push(json!({"role":"assistant","live":true,"content":""}));
+    assert!(!received(&turns, 0));
+    turns[1]["requestSent"] = json!(true);
+    assert!(received(&turns, 0));
+    turns[1]["content"] = json!("好");
+    assert!(!received(&turns, 0));
+    turns[1]["content"] = json!("");
+    turns[1]["error"] = json!(true);
+    assert!(!received(&turns, 0));
 }

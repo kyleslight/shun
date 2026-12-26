@@ -14,6 +14,12 @@ thread_local! {
     pub static DRAFT_REMOVE:RectCell=Default::default();
     pub static COMPOSE:RectCell=Default::default();
     pub static TERMINAL:RectCell=Default::default();
+    pub static QUOTE:RectCell=Default::default();
+    pub static REPLY:RectCell=Default::default();
+    pub static FINAL_REPLY:RectCell=Default::default();
+    pub static BUBBLE:RectCell=Default::default();
+    pub static CARD:RectCell=Default::default();
+    pub static RETRY:RectCell=Default::default();
     pub static TASK:RectCell=Default::default();
     pub static MENU:RectCell=Default::default();
     pub static METER: std::cell::Cell<Point<Pixels>> = std::cell::Cell::default();
@@ -67,6 +73,168 @@ pub fn check(window: &mut Window, cx: &mut Context<Desktop>, path: String) {
         return;
     }
     cx.spawn_in(window, async move |this, cx| {
+        if std::env::args().any(|arg| arg == "--idle-check") {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = cx.update(|w, _| {
+                assert!(!w.is_window_active(), "Idle check requires an unfocused window");
+                let frame = w.render_to_image().unwrap();
+                frame.save(&path).unwrap();
+                let bounds = FINAL_REPLY.get();
+                let device = |x: Pixels| (f32::from(x) * w.scale_factor()) as u32;
+                let visible = (device(bounds.top())..device(bounds.bottom())).any(|y| {
+                    (device(bounds.left())..device(bounds.right())).any(|x| frame.get_pixel(x, y).0[0] > 165)
+                });
+                println!("check memory idle {visible}");
+            });
+            return;
+        }
+        if std::env::args().any(|arg| arg == "--chat-check") {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = cx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                w.render_to_image().unwrap().save(&path).unwrap();
+                let handle = this.upgrade().unwrap();
+                let draft = handle.read(cx).drafts["conversation"].clone();
+                draft.update(cx, |v, cx| {
+                    v.reset(w, cx);
+                    v.replace_text_in_range(None, "你好", w, cx)
+                });
+                w.draw(cx).clear(cx);
+                let frame = w.render_to_image().unwrap();
+                frame.save(format!("{path}.draft.png")).unwrap();
+                let origin = COMPOSE.get().origin;
+                let scale = w.scale_factor();
+                let x = ((f32::from(origin.x) + 42.) * scale) as u32;
+                let y = ((f32::from(origin.y) + 7.) * scale) as u32;
+                assert!((y..y + (30. * scale) as u32).any(|j| {
+                    (x..x + (40. * scale) as u32).any(|i| frame.get_pixel(i, j).0[0] > 200)
+                }));
+                let position = BUBBLE.get().center();
+                w.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Right,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = cx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                w.render_to_image()
+                    .unwrap()
+                    .save(format!("{path}.menu.png"))
+                    .unwrap();
+                let handle = this.upgrade().unwrap();
+                let s = handle.read(cx);
+                let live = s.turns.last().unwrap();
+                assert_eq!(live["waiting"], "now");
+                assert_eq!(live["content"], "我看看周六有哪些车。");
+                let progress = &live["blocks"][1]["tools"][0]["progress"];
+                assert_eq!(progress["progressTarget"], "周六去海边的公交路线");
+                assert_eq!(progress["progressCount"], "1/2");
+                assert!(s.personal() && s.exchange.is_none() && s.ui.panel == "message-actions");
+                assert_eq!(s.ui.data["text"], "我查一下周六的天气。");
+                let p = s.ui.anchor;
+                click(w, cx, f32::from(p.x) + 18., f32::from(p.y) + 28.);
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _ = cx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let handle = this.upgrade().unwrap();
+                let s = handle.read(cx);
+                assert_eq!(
+                    s.ui.reactions.get("conversation:a:0").map(String::as_str),
+                    Some("🩷")
+                );
+                w.render_to_image()
+                    .unwrap()
+                    .save(format!("{path}.reacted.png"))
+                    .unwrap();
+                w.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position: BUBBLE.get().center(),
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Right,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = cx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                let p = REPLY.get().center();
+                click(w, cx, p.x.into(), p.y.into());
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let _ = cx.update(|w, cx| {
+                let handle = this.upgrade().unwrap();
+                // Observe the existing frame without forcing a draw or sending input.
+                let frame = w.render_to_image().unwrap();
+                frame.save(format!("{path}.quote.png")).unwrap();
+                let bounds = QUOTE.get();
+                let device = |x: Pixels| (f32::from(x) * w.scale_factor()) as u32;
+                let visible = (device(bounds.top())..device(bounds.bottom())).any(|y| {
+                    (device(bounds.left())..device(bounds.right())).any(|x| frame.get_pixel(x, y).0[0] > 145)
+                });
+                assert!(visible, "Quote did not paint after Reply");
+                println!(
+                    "check memory chat {}",
+                    handle
+                        .read(cx)
+                        .ui
+                        .quotes
+                        .get("conversation")
+                        .map(String::as_str)
+                        == Some("我查一下周六的天气。")
+                );
+            });
+            return;
+        }
+        if std::env::args().any(|arg| arg == "--retry-check") {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = cx.update(|w, cx| {
+                w.draw(cx).clear(cx);
+                w.render_to_image().unwrap().save(&path).unwrap();
+                let draft = this.upgrade().unwrap().read(cx).drafts["conversation"].clone();
+                draft.update(cx, |d, cx| d.set_content("未发送的草稿".into(), w, cx));
+                let p = RETRY.get().center();
+                for _ in 0..2 {
+                    click(w, cx, p.x.into(), p.y.into());
+                }
+            });
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let _ = cx.update(|w, cx| {
+                let draft = this.upgrade().unwrap().read(cx).drafts["conversation"].clone();
+                assert_eq!(draft.read(cx).content.as_ref(), "未发送的草稿");
+                let p = CARD.get().center();
+                click(w, cx, p.x.into(), p.y.into());
+                println!(
+                    "check memory retry {}",
+                    this.upgrade().unwrap().read(cx).selected == "another"
+                );
+            });
+            return;
+        }
         if std::env::args().any(|arg| arg == "--motion") {
             let _ = cx.update(|w, cx| {
                 w.activate_window();

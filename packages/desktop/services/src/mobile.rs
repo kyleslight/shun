@@ -50,9 +50,21 @@ async fn recv(ws: &mut Socket) -> Result<V> {
         }
     }
 }
-async fn send(ws: &mut Socket, v: V) -> Result<()> {
-    ws.send(Message::Text(v.to_string().into())).await?;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// The same task drives reads and heartbeats. A blocked flush must end this
+// session so the link supervisor can replace the socket, never reuse it.
+async fn write_frame<S>(ws: &mut WebSocketStream<S>, raw: String) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(WRITE_TIMEOUT, ws.send(Message::Text(raw.into())))
+        .await
+        .context("Mobile connection write timed out")??;
     Ok(())
+}
+async fn send(ws: &mut Socket, v: V) -> Result<()> {
+    write_frame(ws, v.to_string()).await
 }
 struct Link {
     online: Arc<AtomicBool>,
@@ -169,7 +181,7 @@ async fn session(
                 };
                 raw = crypto::encode(l, smaller, n, host)?;
             }
-            ws.send(Message::Text(raw.into())).await?;
+            write_frame(&mut ws, raw).await?;
         }
     }
 }
@@ -354,5 +366,32 @@ impl Devices {
             _ => {}
         }
         Ok(json!({"phones":list(host),"computers":list(client)}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn stalled_peer_releases_session_and_a_fresh_link_can_write() {
+        let (stream, _unread) = tokio::io::duplex(64);
+        let mut stalled = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        let failure = tokio::time::timeout(
+            WRITE_TIMEOUT + Duration::from_secs(2),
+            write_frame(&mut stalled, "x".repeat(4096)),
+        )
+        .await
+        .expect("stalled write held the session open")
+        .unwrap_err();
+        assert!(failure.is::<tokio::time::error::Elapsed>());
+        drop(stalled);
+
+        let (stream, peer) = tokio::io::duplex(64);
+        let mut fresh = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        let mut receiver = WebSocketStream::from_raw_socket(peer, Role::Server, None).await;
+        write_frame(&mut fresh, "ready".into()).await.unwrap();
+        assert_eq!(receiver.next().await.unwrap().unwrap(), Message::text("ready"));
     }
 }

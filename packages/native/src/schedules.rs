@@ -1,4 +1,5 @@
 use super::*;
+pub mod outcome;
 use jiff::{Timestamp, tz::TimeZone};
 
 fn field(expr: &str, min: u8, max: u8) -> Result<u64> {
@@ -91,6 +92,10 @@ pub fn edit(s: &mut State, m: &str, i: &V) -> Result<V> {
     } else {
         &i["patch"]
     };
+    if let Some(required) = patch.get("requireOutcome") {
+        ensure!(required.is_boolean() && s.meta(text(row,"taskId"))?["purpose"]=="assistant", "Outcome reporting requires an assistant schedule");
+        row["requireOutcome"] = required.clone();
+    }
     for k in ["name", "prompt", "trigger", "missedPolicy", "status"] {
         if !patch[k].is_null() {
             row[k] = patch[k].clone()
@@ -116,7 +121,7 @@ fn target(parent: &V, row: &V) -> V {
     }
     let at = now();
     json!({"id":uid(),"title":row["name"],"workspace":parent["workspace"],
-        "purpose":"background","parentTaskId":parent["id"],"scheduleId":row["id"],
+        "purpose":"background","parentTaskId":parent["id"],"scheduleId":row["id"],"requireOutcome":row["requireOutcome"],
         "providerId":parent["providerId"],"model":parent["model"],"capabilities":parent["capabilities"],
         "trusted":parent["trusted"],"createdAt":at,"updatedAt":at,"hasMessages":false})
 }
@@ -129,13 +134,35 @@ pub fn publish(s: &mut State, child: &V, args: &V) -> Result<String> {
             && s.meta(parent)?["purpose"] == "assistant",
         "Missing assistant schedule"
     );
+    if child["requireOutcome"] != true {
+        return enqueue(s,child,text(child,"scheduleId"),args);
+    }
+    let id = text(child,"id");
+    let run = &s.active.get(id).context("Inactive schedule")?.run;
+    outcome::validate(s.events.get(id).map(Vec::as_slice).unwrap_or_default(),run,args)?;
+    let mut report = args.clone();
+    let zh = s.config["language"] == "zh-CN";
+    let label = match text(args,"outcome") {
+        "changed" => if zh {"已执行"} else {"Changed"},
+        "partial" => if zh {"部分完成"} else {"Partially completed"},
+        "no_change" => if zh {"无符合条件的项目"} else {"Nothing eligible"},
+        _ => if zh {"受阻"} else {"Blocked"},
+    };
+    report["text"] = json!(format!("**{label}** · {}",text(args,"text")));
+    let mut result: V = serde_json::from_str(&enqueue(s,child,text(child,"scheduleId"),&report)?)?;
+    ensure!(result["queued"]==true,"Duplicate report key. Use a unique key for this occurrence.");
+    result["outcome"]=args["outcome"].clone();
+    Ok(result.to_string())
+}
+pub(super) fn enqueue(s:&mut State, child:&V, scope:&str, args:&V)->Result<String>{
+    let parent=text(child,"parentTaskId");
     let key = text(args, "key").trim();
     let body = text(args, "text").trim();
     ensure!(
         (1..=300).contains(&key.chars().count()) && (1..=12000).contains(&body.chars().count()),
         "Invalid report"
     );
-    let source = format!("{}:{}:{}", parent, text(child, "scheduleId"), key);
+    let source = format!("{parent}:{scope}:{key}");
     let hash = ring::digest::digest(&ring::digest::SHA256, source.as_bytes());
     let id = format!(
         "update-{}",
@@ -173,7 +200,7 @@ fn delivered(s: &State, parent: &str, id: &str) -> bool {
             .flatten()
             .any(|t| t["id"] == id)
 }
-fn flush(s: &mut State) -> Result<()> {
+pub(super) fn flush(s: &mut State) -> Result<()> {
     let Some(pending) = s.schedules["pendingReports"]
         .as_object()
         .filter(|p| !p.is_empty())
@@ -265,17 +292,24 @@ pub async fn launch(db: Shared, id: &str, manual: bool) -> Result<V> {
                 continue;
             }
             let ok =
-                run.is_some_and(|id| {
+                run.as_deref().is_some_and(|id| {
                     s.events.get(&task).into_iter().flatten().rev().any(|e| {
                         e["payload"]["runId"] == id && e["payload"]["event"]["type"] == "done"
                     })
                 });
+            let required = row["requireOutcome"] == true;
+            let receipt = run.as_deref().and_then(|id| outcome::recorded(s.events.get(&task)?,id));
+            let status = outcome::status(ok,required,receipt.as_deref());
+            if required && receipt.is_none() && let Ok(child) = s.meta(&task) {
+                let message = if s.config["language"]=="zh-CN" {"本次运行未提交可核验的结果，已标记为失败。"} else {"Run failed to submit a verifiable outcome."};
+                let _ = enqueue(&mut s,&child,&key,&json!({"key":task,"text":message}));
+            }
             let mut v = s.schedules.clone();
             if let Some(r) = v["schedules"].as_array_mut().and_then(|rs| {
                 rs.iter_mut()
                     .find(|r| r["id"] == key && r["lastRunAt"] == row["lastRunAt"])
             }) {
-                r["lastStatus"] = json!(if ok { "succeeded" } else { "failed" });
+                r["lastStatus"] = json!(status);
                 let _ = commit(&mut s, v);
             }
             break;

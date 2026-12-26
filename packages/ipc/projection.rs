@@ -24,6 +24,11 @@ pub fn project(turns: &mut Vec<V>, env: &V) {
     let e = &p["event"];
     t["lastActivityAt"] = at.clone();
     match text(e, "type") {
+        "request_sent" => t["requestSent"] = json!(true),
+        "phase" => {
+            t["waitingForModel"] = json!(true);
+            t["phase"] = e["text"].clone();
+        }
         "preparing_tool" | "reasoning" => {
             t["waitingForModel"] = json!(true);
             t["phase"] = json!(match text(e, "name") {

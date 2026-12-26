@@ -1,4 +1,5 @@
 // macOS: node --experimental-strip-types scripts/desktop-interactions.mjs
+import { createServer } from 'node:net'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises'
@@ -38,21 +39,74 @@ if(!motion){
   turns.at(-1).tools=[{id:'read-image',name:'read',input:JSON.stringify({path:'image.png'}),state:'done',
     attachments:[photo]}]
 }
-const server = await startHostServer(home,{
+const retry = process.env.SHUN_TEST_RETRY === '1'
+const sent = []
+const idle = process.env.SHUN_TEST_IDLE==='1'
+let ended = false
+const chat = idle || process.env.SHUN_TEST_CHAT==='1'
+if(chat){
+  tasks[0].workspace=''
+  tasks[0].purpose='assistant'
+  tasks.pop()
+  turns.splice(0, turns.length,
+    {id:'q',role:'user',content:'周六想去海边走走，天气怎么样？'},
+    {id:'a',role:'assistant',content:'我查一下周六的天气。上午晴，下午可能有阵雨。要不要早点出门？',timeline:[
+      {type:'text',text:'我查一下周六的天气。'},
+      {type:'tool',tool:{id:'search',name:'web_search',state:'done'}},
+      {type:'text',text:'上午晴，下午可能有阵雨。要不要早点出门？'}]},
+    {id:'u',role:'user',content:'好呀，帮我看看怎么过去。'},
+    {id:'b',role:'assistant',content:'我看看周六有哪些车。还在生成',timeline:[
+      {type:'text',text:'我看看周六有哪些车。'},
+      {type:'tool',tool:{id:'now',name:'web_search',state:'running',input:{task_depth_reason:'周六去海边的公交路线'},fanout:{lines:[{state:'done'},{state:'running'}]}}},
+      {type:'text',text:'还在生成'}]})
+}
+if(retry){
+  const attachments = turns.at(-2).attachments
+  turns.splice(0,turns.length,
+    {id:'a',role:'assistant',content:'已交给任务（shun://task/another）。检查 `.navigationDestination(item: $feedPage)` 的位置。'},
+    {id:'photo',role:'user',content:'这是什么？',attachments},
+    {id:'failure',role:'assistant',error:true,content:'Please try again.'})
+}
+const fixture = {
   async initialize(){},async close(){},
   async call(method,input){
+    if(retry && method==='model.select')return {}
+    if(retry && method==='task.send'){sent.push(input);return {runId:'new'}}
     if(method==='hello') return {protocol:HOST_PROTOCOL}
     if(method==='provider.catalog')return {providers:[{id:'deepseek',topLevel:true,name:'DeepSeek',endpoint:'https://example.com',models:[{id:'current'}]}]}
     if(method==='configuration') return {providerId:'a',model:'current',providers:[{id:'a',name:'DeepSeek',endpoint:'http://localhost:8080',models:[{id:'current',contextWindow:1048576}]}]}
     if(method==='task.list') return tasks
-    if(method==='task.events')return {events:[],activeRun:motion?'b':undefined}
-    if(method==='task.snapshot') return {activeRun:motion?'b':undefined,task:tasks.find(t=>t.id===input.taskId),turns:input.taskId==='personal'?turns.map(t=>({...t,content:'Fade test  '.repeat(260)})):turns,sequence:1}
+    if(idle && method==='task.events')return {events:[],sequence:ended?2:1,activeRun:ended?null:'b'}
+    if(idle && method==='task.snapshot'){
+      if(!ended) setTimeout(()=>{
+        ended=true
+        tasks[0].sequence=2
+        turns[3]={id:'b',role:'assistant',content:'公交车直达海边。',completedAt:Date.now()}
+      },5200)
+      return {task:tasks[0],turns,sequence:ended?2:1,activeRun:ended?null:'b'}
+    }
+    if(method==='task.events')return {events:[],activeRun:motion||chat?'b':undefined}
+    if(method==='task.snapshot') return {activeRun:motion||chat?'b':undefined,task:tasks.find(t=>t.id===input.taskId),turns:input.taskId==='personal'?turns.map(t=>({...t,content:'Fade test  '.repeat(260)})):turns,sequence:1}
     if(method==='assistant.overview') return {runs:[],schedules:[],memories:[{id:'m',text:'Example'}]}
     if(method==='skill.list')return [{id:'skill:sample',name:'Sample',enabled:true}]
     if(method==='background.list') return []
     throw Error('Unexpected method '+method)
   },
+}
+const server = await startHostServer(home,fixture)
+await mkdir(join(home,'native'),{recursive:true})
+const rpc = createServer(async socket=>{
+  socket.on('error',()=>{})
+  const lines = createInterface({input:socket})
+  for await(const line of lines){
+    try {
+      const {method,input}=JSON.parse(line)
+      socket.end(JSON.stringify({result:await fixture.call(method,input)}))
+    } catch {socket.end(JSON.stringify({error:'Unsupported fixture method'}))}
+    break
+  }
 })
+await new Promise((resolve,reject)=>rpc.once('error',reject).listen(join(home,'native','rpc'),resolve))
 let preferenceReads = 0
 const desktop = await startHostServer(join(home,'desktop-capabilities'),{
   async initialize(){}, async close(){},
@@ -66,7 +120,7 @@ const desktop = await startHostServer(join(home,'desktop-capabilities'),{
     throw Error('Unexpected action')
   }
 })
-const child = spawn(`packages/desktop/target/${release?'release':'debug'}/shun-desktop`,['--probe','--exercise','--fixture','--open=conversation',...(motion?['--motion']:[])],{
+const child = spawn(`packages/desktop/target/${release?'release':'debug'}/shun-desktop`,['--probe','--exercise','--fixture','--open=conversation',...(motion?['--motion']:[]),...(retry?['--retry-check']:[]),...(idle?['--idle-check']:chat?['--chat-check']:[])],{
   env:{...process.env,SHUN_TEST_TRANSPORT:'1',SHUN_HOME:home,HOME:home,SHELL:"/bin/sh",SHUN_USER_DATA:home,SHUN_FRAME:join(home,'probe.png')},stdio:['ignore','pipe','inherit'],
 })
 const timeout=setTimeout(()=>child.kill(),80000)
@@ -78,7 +132,17 @@ try {
     if(line==='transition skills true') assert.ok(preferenceReads>=2,'Retry settings before opening the editor')
     if(line.startsWith('check memory '))break
   }
-  if(motion){
+  if(idle){
+    assert.ok(events.has('check memory idle true'),[...events].join('\n'))
+    console.log('Idle reply painted without pointer input')
+  }else if(chat){
+    assert.ok(events.has('check memory chat true'),[...events].join('\n'))
+    console.log('Personal chat and context menu passed')
+  }else if(retry){
+    assert.ok(events.has('check memory retry true'),[...events].join('\n'))
+    assert.deepEqual(sent,[{taskId:'conversation',messageId:'retry-failure',text:'这是什么？',attachments:['image']}])
+    console.log('Retry and task navigation passed')
+  }else if(motion){
     assert.ok(events.has('check memory motion true'),'Expected changing shimmer and blinking caret')
     console.log('Animation cadence and blinking caret passed')
   } else {
@@ -95,6 +159,7 @@ try {
   clearTimeout(timeout)
   child.kill()
   await desktop.close()
+  rpc.close()
   await server.close()
   if(process.env.SHUN_KEEP_FIXTURE)console.log(home)
   else await rm(home,{force:true,recursive:true})

@@ -39,6 +39,15 @@ pub fn connect() -> (Sender, async_channel::Receiver<Reply>) {
                 });
                 continue;
             }
+            if req["op"] == "save-reactions" {
+                let dir = shun_services::profile_dir();
+                if let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir)
+                    && serde_json::to_writer(&mut file, &req["items"]).is_ok()
+                {
+                    let _ = file.persist(dir.join("chat-reactions.json"));
+                }
+                continue;
+            }
             let result = session.request(&req).unwrap_or(Value::Null);
             match req["op"].as_str() {
                 Some("close") => stream = None,

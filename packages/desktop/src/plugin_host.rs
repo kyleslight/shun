@@ -154,3 +154,14 @@ impl Desktop {
         width
     }
 }
+
+pub fn invalidate_view(w: &Window) {
+    if let Ok(handle) = HasWindowHandle::window_handle(w)
+        && let RawWindowHandle::AppKit(h) = handle.as_raw()
+    {
+        unsafe extern "C" {
+            fn shun_invalidate_view(view: *mut std::ffi::c_void);
+        }
+        unsafe { shun_invalidate_view(h.ns_view.as_ptr()) }
+    }
+}

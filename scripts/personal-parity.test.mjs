@@ -18,7 +18,7 @@ test('personal conversation compares requests and events through discovery, exec
   const root=await mkdtemp(join(tmpdir(),'shun-compare-'))
   const exe=resolve(process.env.SHUN_TEST_BIN||'packages/native/target/release/shun')
   const cli=async(...args)=>(await promisify(execFile)(exe,args,{cwd:root,env:{...process.env,SHUN_HOME:root,SHUN_USER_DATA:root,SHUN_API_KEY:'fixture'}})).stdout
-  const selected=['web_search','web_read','research_fanout','memory_search','history_search','background_list','web_history_read','topic_read','topic_update','memory_update','assistant_task_read','plugin_tool_search','read','bash','grep','ls','find','edit','write']
+  const selected=['web_search','web_read','research_fanout','memory_search','history_search','background_list','web_history_read','topic_read','topic_update','memory_update','assistant_task_read','assistant_task_start','assistant_task_continue','plugin_tool_search','read','bash','grep','ls','find','edit','write']
   const profiles=[[],[]]
   const events=[[],[]]
   let phase=0
@@ -31,7 +31,7 @@ test('personal conversation compares requests and events through discovery, exec
     const names=tools.map(t=>t.function.name).filter(k=>selected.includes(k)).sort()
     const history=messages.filter(m=>['user','assistant','tool'].includes(m.role)).map(m=>[m.role,m.tool_calls?.[0]?.function.name||'',m.role==='tool'&&m.content==='[]'])
     const system=messages.filter(m=>m.role==='system').map(m=>m.content).join('\n')
-    observed.push({names,history,policy:system.includes('Personal conversation response policy'),rules:webSearchGroundRules.map(rule=>system.includes(rule)),users:messages.filter(m=>m.role==='user').map(m=>m.content)})
+    observed.push({names,history,quick:system.includes('For a quick public lookup, stay on the requested sources.'),policy:system.includes('Personal conversation response policy'),rules:webSearchGroundRules.map(rule=>system.includes(rule)),users:messages.filter(m=>m.role==='user').map(m=>m.content)})
     res.writeHead(200,{'content-type':'text/event-stream'})
     const push=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({id:'test-'+n,object:'chat.completion.chunk',created:Math.floor(Date.now()/1000),model,choices:[{index:0,delta,finish_reason}]})+'\n\n')
     if(n===3){
@@ -84,6 +84,7 @@ test('personal conversation compares requests and events through discovery, exec
   assert.equal(read.at(-1).tool.fanout.lines[0].state,'failed')
   assert.equal(profiles[0].length,5)
   assert.ok(profiles[0][0].rules.every(Boolean)&&profiles[0][0].policy)
+  assert.ok(profiles[0][0].quick)
   assert.ok(profiles[0][0].names.includes('web_search'))
   assert.ok(profiles[0][0].names.includes('research_fanout'))
   assert.ok(profiles[0][0].names.includes('bash'))

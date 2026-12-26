@@ -537,6 +537,9 @@ impl Desktop {
                 Some("queued") => "Queued".into(),
                 Some("running") => "Running".into(),
                 Some("failed") => "Failed".into(),
+                Some("partial") => "Partial".into(),
+                Some("blocked") => "Blocked".into(),
+                Some("no_change") => "No change".into(),
                 _ if v["status"] == "active" && !v["next"].is_null() => field(v, "next"),
                 _ => field(v, "status"),
             };

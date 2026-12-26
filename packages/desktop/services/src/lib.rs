@@ -19,6 +19,7 @@ use paths::*;
 mod browser;
 mod display;
 pub use display::render_text;
+mod media;
 mod mobile;
 mod schedule;
 pub mod terminal;
@@ -178,6 +179,13 @@ impl Desktop {
                 projection::project(turns, row)
             }
             self.view["sequence"] = json!(seq);
+            if self.view["activeRun"].is_string()
+                && self.view["activeRun"] != diff["activeRun"]
+                && let Some(i) =
+                    rows(&self.view["turns"]).position(|t| t["id"] == self.view["activeRun"])
+            {
+                from = from.min(i);
+            }
             self.view["activeRun"] = diff["activeRun"].clone();
             refresh |= diff["sequence"] != seq;
         }
@@ -201,8 +209,21 @@ impl Desktop {
         }
         let v = &self.view;
         let turns = rows(&v["turns"])
+            .enumerate()
             .skip(from)
-            .map(|t| display::message(t, id, &v["activeRun"]))
+            .map(|(index,t)| {
+                if v["task"]["purpose"] == "assistant" && index > 0 && v["turns"][index-1]["role"] == "user"
+                    && !text(&v["turns"][index-1],"content").is_empty()
+                    && let Some(message) = display::reaction_reply(t,id,&v["activeRun"]) {
+                    return message;
+                }
+                display::desktop_message(
+                    t,
+                    id,
+                    &v["activeRun"],
+                    v["task"]["purpose"] == "assistant",
+                )
+            })
             .collect::<Vec<_>>();
         let usage = rows(&v["turns"]).rev().find_map(|t| t.get("contextUsage"));
         Ok(
@@ -332,6 +353,13 @@ impl Desktop {
                 }
                 Ok(display::models(&self.config))
             }
+            "retry" => {
+                let snapshot = call("task.snapshot", task).await?;
+                let request = retry_request(&snapshot, id, text(q, "target"))?;
+                self.config = call("configuration", json!({})).await?;
+                self.sync(id).await?;
+                call("task.send", request).await
+            }
             "send" => {
                 let mut content = s.to_string();
                 if q["skill"].is_object() {
@@ -427,4 +455,44 @@ pub fn task_directory(id: &str, workspace: &str) -> PathBuf {
     } else {
         workspace.into()
     }
+}
+
+// Reuse task-owned attachments, including uploads from another device.
+fn retry_request(snapshot: &V, id: &str, failed: &str) -> Result<V> {
+    ensure!(
+        snapshot["activeRun"].is_null() && safe(failed),
+        "Task changed"
+    );
+    let mut turns = rows(&snapshot["turns"]).rev();
+    let reply = turns.next().context("Missing reply")?;
+    ensure!(
+        reply["role"] == "assistant"
+            && reply["error"] == true
+            && reply["id"] == failed
+            && reply["backgroundUpdate"].is_null(),
+        "Task changed"
+    );
+    let user = turns.next().context("Missing message")?;
+    ensure!(user["role"] == "user", "Missing message");
+    let ids = rows(&user["attachments"])
+        .map(|a| &a["id"])
+        .collect::<Vec<_>>();
+    Ok(json!({"taskId":id,"text":user["content"],"attachments":ids,
+        "messageId":format!("retry-{failed}")}))
+}
+
+#[test]
+fn retry_preserves_uploads_and_rejects_stale_clicks() {
+    let mut snapshot = json!({"turns":[{"role":"user","content":"看图","attachments":[{"id":"mobile"}]},
+        {"role":"assistant","id":"failed","error":true}]});
+    let req = retry_request(&snapshot, "task", "failed").unwrap();
+    assert_eq!(req["text"], "看图");
+    assert_eq!(req["attachments"], json!(["mobile"]));
+    assert_eq!(req, retry_request(&snapshot, "task", "failed").unwrap());
+    assert!(retry_request(&snapshot, "task", "older").is_err());
+    snapshot["activeRun"] = json!("other");
+    assert!(retry_request(&snapshot, "task", "failed").is_err());
+    snapshot["activeRun"] = V::Null;
+    snapshot["turns"][1]["error"] = json!(false);
+    assert!(retry_request(&snapshot, "task", "failed").is_err());
 }

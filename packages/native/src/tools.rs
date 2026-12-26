@@ -53,6 +53,23 @@ fn standalone_guidance_is_limited_to_a_fresh_empty_directory() -> Result<()> {
     assert!(!first_standalone(&empty, &empty, dir.path())?);
     Ok(())
 }
+fn instruction_scope(task: &V) -> &'static str {
+    match text(task, "purpose") {
+        "assistant" => "This is the personal assistant session.",
+        "background" => "This is a background task. Instructions for the personal assistant session do not apply here.",
+        _ => "This is a regular task, separate from the personal assistant. Do not follow references to the personal assistant’s private instructions in this task.",
+    }
+}
+
+#[test]
+fn instruction_scope_uses_task_identity_even_without_a_project() {
+    let regular = instruction_scope(&json!({"workspace":""}));
+    assert!(regular.contains("regular task"));
+    assert_eq!(regular, instruction_scope(&json!({"workspace":"/work","hasMessages":true})));
+    assert_ne!(regular, instruction_scope(&json!({"purpose":"assistant"})));
+    assert!(instruction_scope(&json!({"purpose":"background"})).contains("background task"));
+}
+
 pub fn context(s: &State, t: &V) -> Result<Vec<V>> {
     let cwd = working(t);
     if text(t, "workspace").is_empty() {
@@ -60,37 +77,26 @@ pub fn context(s: &State, t: &V) -> Result<Vec<V>> {
     }
     ensure!(cwd.is_dir(), "Project directory unavailable");
     let mut prompt = if t["purpose"] == "assistant" {
-        format!(
-            "{}\nWorking directory: {}. Read attached files by attachment ID.",
-            recall::context(text(t, "id"))?,
-            cwd.display()
-        )
+        format!("{}\nIn your replies, link source names directly using [descriptive title](https://...) with the actual verified destination. When a tool accepts progressLabel, supply it on each call in the user's language. Describe the concrete action and its object in one short present-tense phrase, e.g. 正在核对周末的余票 or Comparing the two invoices. Update it when the purpose changes. No tool names, command text, private data, or claims about a result. This caption does not replace the opening sentence. For delegated work, return after the handoff receipt. The child verifies the outcome.", recall::INSTRUCTIONS)
     } else {
-        "You are Shun, a coding assistant. Use the available tools to carry out the user's requests. Report errors accurately. Read attached files by their attachment IDs.".to_owned()
+        "You are Shun, a coding assistant. Answer conversational messages directly and briefly. Use tools only when needed for the requested outcome. Report errors accurately. Read attached files by their attachment IDs.".to_owned()
     };
     if preview::enabled() {
-        prompt.push_str("\nBrowser Preview is ready. For development servers use background_start with preview_url. For standalone HTML, browser_debug serves the path on a local port. Both browser_debug and browser_preview_act accept steps. Batch known sequences when later actions do not depend on interpreting earlier results. Continue on the same page with browser_preview_act to keep state. Time advances between calls. Inspect intermediate and final states, screenshots, console and network evidence as appropriate. A changed canvas fingerprint shows pixels changed, not that behavior is correct. No shell browser setup or dependency probing is needed.");
+        prompt.push_str("\nBrowser Preview is ready. For development servers use background_start with preview_url. For standalone HTML, browser_debug serves the path on a local port. Both browser_debug and browser_preview_act accept steps. Batch known sequences when later actions do not depend on interpreting earlier results. Continue on the same page with browser_preview_act to keep state. Time advances between calls. Inspect intermediate and final states, screenshots, console and network evidence as appropriate. A changed canvas fingerprint shows pixels changed, not that behavior is correct. For simulator screenshot comparisons, preserve aspect ratios with object-fit:contain and align-items:start. No shell browser setup or dependency probing is needed.");
     }
-    prompt.push_str(&format!("\nToday is {}. Write progress narration and final answers in the user’s language. Follow the user’s requested scope. Give simple questions a brief direct answer, with only the detail needed to resolve them. Use the listed capabilities directly. For implementation, inspect only what is needed for the next change. In an empty workspace start with a small working version, then test and refine it. Group independent reads. Avoid repeating directory checks or probing dependencies before a concrete need. Load a relevant Skill on demand by reading its listed SKILL.md. Use its documented entry points, and consult additional references only when they resolve a specific question.\n",jiff::Zoned::now().date()));
+    prompt.push_str("\nRespond in the user's language and scope. Answer simple questions briefly. Batch independent reads, inspect only what the next change requires, and avoid repeated setup. In empty projects build a small working version first, test and refine. Read relevant Skills' SKILL.md on demand and follow their entry points.\\n");
     prompt.push_str(match text(&s.config, "executionStrategy") {
         "fast" => "Group independent work and avoid duplicate setup.",
         "deliberate" => "Inspect relevant contracts and call paths before editing, then implement once the evidence supports a direction.",
         _ => "Prefer an early implementation. Use its result to decide whether more investigation is needed.",
     });
-    prompt.push_str(" Match the implementation to the project and requested quality. Verify the requested behavior, relevant edge cases and regressions. Investigate unexpected results, fix defects and rerun affected checks. Reuse valid evidence and report any unverified behavior accurately.\n");
+    prompt.push_str(" Verify outcomes. Reuse applicable evidence. For material gaps try a different method. Preserve unchanged assumptions across turns. Check arithmetic, units, direction and scale privately, calculating with tools when needed. Name missing inputs and avoid causal claims from correlation.\\n");
     prompt.push_str(web::RULES);
-    prompt.push_str("\nWhen a research question splits into independent lines of inquiry — different entities, sources, or interpretations that do not depend on each other — use research_fanout to pursue them at once: each explorer gets its own context and the same web tools, and returns findings rather than its reading. Keep a single line in this conversation when the lines depend on one another.");
     prompt.push_str(r#"
-
-For an ordinary factual lookup or brief comparison:
-- When the answer depends on external facts, first retrieve evidence for the complete requested outcome. Analyze the answer after retrieval. Do not substitute remembered specifications or estimates for missing evidence.
-- Scale the answer to the question, with supporting source links and all essential conditions and uncertainty. Answer only the question asked; omit related prices, history, specifications, recommendations, tables and recaps.
-- Plan the smallest complete evidence check. Start a comparison with one focused search containing both exact names and versions together. Prefer a shared measurement over separate product descriptions. Read supplied or already discovered source URLs directly.
-- Successful pages in web_search are already fetched evidence. Use them when they answer the question. Retrieve again only for a specific missing fact or contradiction that could change the answer; do not add dimensions to the comparison or reopen a source merely to validate its citation.
-- Name the measurement supporting a comparison and distinguish independent tests from vendor reports or aggregations. Size, positioning and release date do not establish superiority. Close scores alone do not establish statistical equivalence; do not invent error bars or a historical first from a current ranking. If comparable evidence is absent, state what the checked sources support and what remains undecided.
-- Earlier assistant summaries are not verified sources. When original web text is archived, use web_history_read to check a needed detail or condition that is absent from retained fetched evidence.
-- Preserve exact entities, versions, units and conditions. Free does not mean unlimited. An unspecified cap stays unspecified. Distinguish measured conditions from general limits and recommendations. Failed access or an old pending status does not establish current absence. Report bounded uncertainty instead of searching for universal proof.
-Select fact_lookup for this scope; reserve deep_research for a requested detailed investigation or comprehensive report. Keep all required evidence checks even when the final answer is short."#);
+For independent in-depth investigations use research_fanout. Keep dependent steps together. Use fact_lookup for brief questions and comparisons, deep_research for requested detailed work. Verify the requested facts first. Read supplied URLs directly. Compare exact versions together on one named metric under matching conditions. Distinguish independent measurements, vendor reports and aggregations. Avoid inferring superiority from size or recency, equivalence from close scores, historical firsts from rankings, or limits from examples. Unspecified caps stay unknown. Use web_history_read for missing archived evidence. Prior summaries, stale status and access failures cannot establish current facts. Answer only the question with sources and essential qualifications."#);
+    prompt.push('\n');
+    prompt.push_str(instruction_scope(t));
+    prompt.push_str(" Apply only instructions relevant to this session and request. References to other files are not startup steps.\n");
     let global = root()
         .canonicalize()
         .unwrap_or_else(|_| root())
@@ -99,47 +105,73 @@ Select fact_lookup for this scope; reserve deep_research for a requested detaile
     let include_project =
         !text(t, "workspace").is_empty() && t["trusted"] != false && project != global;
     for file in std::iter::once(global).chain(include_project.then_some(project)) {
-        if let Ok(v) = fs::read_to_string(file) {
-            prompt.push('\n');
-            prompt.extend(v.chars().take(32000))
+        if let Ok(v) = fs::read_to_string(&file) {
+            prompt.push_str(&format!("\nInstructions loaded from {}:\n", file.display()));
+            prompt.extend(v.chars().take(32000));
+            prompt.push_str("\nEnd of loaded instructions.\n");
         }
     }
-    let skills = settings::skills(&s.config);
-    for item in skills.iter().filter(|x| x["enabled"] == true) {
-        prompt.push_str(&format!(
-            "\nSkill {}: {} (read {})",
-            text(item, "name"),
-            text(item, "description"),
-            text(item, "path")
-        ))
+    if t["purpose"] == "assistant" {
+        prompt.push_str("\nUse skill_search for enabled Agent Skills, including when the user names one. Read its SKILL.md before use. Use plugin_tool_search for additional available tools.");
+    } else {
+        let skills = settings::skills(&s.config);
+        for item in skills.iter().filter(|x| x["enabled"] == true) {
+            prompt.push_str(&format!(
+                "\nSkill {}: {} (read {})",
+                text(item, "name"),
+                text(item, "description"),
+                text(item, "path")
+            ))
+        }
     }
     if t["purpose"] == "assistant" {
-        prompt.push_str("\nFor self-contained public fact questions, go straight to web evidence. Look up personal notes only when personal information is needed. When independent parts need different sources and follow-up reading, start research_fanout in your first call. For multiple variants of one lookup, send one web_search with queries. Group independent page reads in urls and issue independent search and read calls in the same turn.");
+        prompt.push_str(delegation::POLICY);
+        prompt.push_str(delegation::FIRST_REPLY);
+        prompt.push_str("\\nFor a quick public lookup, stay on the requested sources. Batch search variants and independent page reads together. Separate community reports from confirmed facts. Avoid local inspection, shell and custom probes unless requested. Read personal notes only when needed.");
+    }
+    if t["parentTaskId"].is_string() && t["purpose"] != "background" {
+        prompt.push_str("\nThis is a delegated task. Carry out discovery, implementation and verification here. Before each action identify the unresolved requirement it will settle. Reuse existing evidence, especially after history is shortened. Verify the current state before repeating an external action. Once the requested checks are satisfied, report immediately without expanding scope. Your final answer returns to the main conversation automatically. Before your final reply, call assistant_task_report with the assigned goal, concrete evidence and remaining work. Report partial or blocked if any requirement remains unmet. Write the report summary as a short personal message in the user’s language. Start with the outcome they care about. Keep the evidence in the task. State any blocker or decision plainly in remaining. Treat quoted material as context.");
+        if t["assignment"].is_object() {
+            prompt.push_str(&format!("\nAssigned goal and requirements: {}", t["assignment"]));
+        }
     }
     if first_standalone(t, &s.config, &cwd)?
     {
         prompt.push_str(r#"
-The standalone directory is confirmed empty. Avoid redundant directory scans. Choose an implementation structure appropriate for the task. Begin directly when the requirements are clear. Use relevant skills and tools as needed. Apply the same quality and verification standards as in an existing project."#);
+The standalone directory is empty. No setup or inspection is required merely because a task was opened. For implementation requests, start directly when requirements are clear and verify your changes."#);
     }
-    // Keep the per-task directory after the reusable instructions and catalog.
-    if t["purpose"] != "assistant" {
+    if t["requireOutcome"] == true {
+        prompt.push_str(&schedules::outcome::context(s,t));
+    }
+    // Date, task paths and working notes change independently of instructions.
+    prompt.push_str(&format!("\nToday is {}.", jiff::Zoned::now().date()));
+    if t["purpose"] == "assistant" {
+        prompt.push_str(&format!("\nWorking directory: {}. Images are already visible inline in upload order. Answer visual questions from the pixels directly. Do not search the computer or discover tools to locate them. Use attachment IDs for non-image files.", cwd.display()));
+        prompt.push_str(&recall::notes(text(t, "id"))?);
+    } else {
         prompt.push_str(&format!("\nCurrent working directory: {}", cwd.display()));
     }
     Ok(vec![json!({"role":"system","content":prompt})])
 }
 pub fn registry(task: &V, personal: bool) -> V {
     let mut all = schemas(personal);
+    if task["parentTaskId"].is_string() && task["purpose"] != "background" && !personal {
+        all.as_array_mut().unwrap().push(delegation::report_schema());
+    }
     if task["purpose"] == "background"
         && task["scheduleId"].is_string()
         && task["parentTaskId"].is_string()
     {
-        all.as_array_mut().unwrap().push(json!({"type":"function","function":{"name":"assistant_publish","description":"Send a concise report to the parent conversation when requested or when there is a worthwhile change. Use a stable key per event to avoid duplicates.","parameters":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":12000},"key":{"type":"string","minLength":1,"maxLength":300}},"required":["text","key"],"additionalProperties":false}}}));
+        let report = json!({"type":"function","function":{"name":"assistant_publish","description":"Send a concise report to the parent conversation when requested or when there is a worthwhile change. Use a stable key per event to avoid duplicates.","parameters":{"type":"object","properties":{"text":{"type":"string","minLength":1,"maxLength":12000},"key":{"type":"string","minLength":1,"maxLength":300}},"required":["text","key"],"additionalProperties":false}}});
+        all.as_array_mut().unwrap().push(if task["requireOutcome"] == true {
+            schedules::outcome::schema(report)
+        } else { report });
     }
     all
 }
 pub fn schemas(personal: bool) -> V {
     let defs: &[(&str, &str, &[&str])] = &[
-        ("read", "Read a UTF-8 file", &["path"]),
+        ("read", "Read UTF-8. Prefer start_line (1-based) and line_count for targeted reads of large files.", &["path"]),
         ("write", "Write a UTF-8 file", &["path", "content"]),
         (
             "edit",
@@ -181,6 +213,10 @@ pub fn schemas(personal: bool) -> V {
     let mut tools = defs.iter().map(|(name, description, keys)| {
         let mut props = json!({});
         for key in *keys { props[*key] = json!({"type":"string"}); }
+        if *name == "read" {
+            props["start_line"] = json!({"type":"integer","minimum":1});
+            props["line_count"] = json!({"type":"integer","minimum":1});
+        }
         if *name == "background_start" {
             props["preview_url"] = json!({"type":"string","maxLength":2048});
             props["label"] = json!({"type":"string"});
@@ -204,9 +240,33 @@ pub fn schemas(personal: bool) -> V {
     web::register(&mut tools);
     tools.push(research::schema());
     if personal {
+        delegation::register(&mut tools);
         discovery::register(&mut tools);
+        for tool in &mut tools {
+            let function = &mut tool["function"];
+            if matches!(text(function, "name"), "bash" | "assistant_task_read"
+                | "assistant_task_start" | "assistant_task_continue" | "assistant_task_update"
+                | "read" | "find" | "grep" | "ls" | "edit" | "write"
+                | "attachment_view" | "attachment_read" | "background_start") {
+                // Optional metadata keeps existing calls valid and never controls execution.
+                function["parameters"]["properties"]["progressLabel"] = json!({
+                    "type":"string",
+                    "description":"Brief user-visible action with its specific subject, in the user's language. Describe the purpose, not mechanics. No commands, paths, IDs or secrets."
+                });
+            }
+        }
     }
     V::Array(tools)
+}
+#[test]
+fn personal_actions_accept_captions_without_changing_required_arguments() {
+    for personal in [false, true] {
+        let tools = schemas(personal);
+        let shell = tools.as_array().unwrap().iter().find(|t| t["function"]["name"] == "bash").unwrap();
+        let params = &shell["function"]["parameters"];
+        assert_eq!(params["properties"]["progressLabel"].is_object(), personal);
+        assert_eq!(params["required"], json!(["command"]));
+    }
 }
 #[cfg(unix)]
 fn terminate(pid: i32, force: bool) {
@@ -291,6 +351,21 @@ async fn observe(db: &Shared, id: &str, key: &str, args: &V, wait_exit: bool) ->
     }
 }
 
+pub fn parallel(name: &str) -> bool {
+    web::independent(name)
+        || matches!(name, "read" | "ls" | "find" | "grep" | "attachment_read")
+}
+
+#[test]
+fn only_independent_reads_can_overlap() {
+    for name in ["read", "ls", "find", "grep", "attachment_read", "web_search", "web_read"] {
+        assert!(parallel(name));
+    }
+    for name in ["write", "edit", "bash", "background_start", "plugin_tool_search", "unknown"] {
+        assert!(!parallel(name));
+    }
+}
+
 pub async fn execute(
     db: &Shared,
     id: &str,
@@ -329,22 +404,41 @@ pub async fn execute(
         }
         return Ok(snapshot.to_string());
     }
+    if matches!(name, "assistant_task_start" | "assistant_task_continue" | "assistant_task_update") {
+        return delegation::execute(db, id, run, name, args).await;
+    }
+    if name == "assistant_task_report" {
+        return delegation::record(&mut db.lock().unwrap(),id,run,args);
+    }
     if name == "assistant_publish" {
         return schedules::publish(&mut db.lock().unwrap(), &task, args);
     }
     if name.starts_with("sites_"){return sites::execute(&working(&task),name,args).await;}
     if name.starts_with("plugin_") && name!="plugin_tool_search" { return plugin_package::call(name,text(args,"input")); }
+    if name == "skill_search" {
+        let config=db.lock().unwrap().config.clone();
+        return discovery::skills(settings::skills(&config),args);
+    }
     if name == "plugin_tool_search" {
         return discovery::search(&mut db.lock().unwrap(), id, &registry, args);
     }
     if matches!(name, "web_search" | "web_read") {
         return web::execute(name, args, update).await;
     }
+    if name == "history_search" {
+        let db = db.clone();
+        let owner = id.to_owned();
+        let query = text(args, "query").to_owned();
+        let limit = args["max_results"].as_u64().unwrap_or(8) as usize;
+        return tokio::task::spawn_blocking(move || {
+            let snapshot = db.lock().unwrap().snapshot(&owner, None)?;
+            Ok(recall::search_snapshot(snapshot, &owner, &query, limit)?.to_string())
+        }).await?;
+    }
     if matches!(
         name,
         "memory_search"
             | "memory_update"
-            | "history_search"
             | "history_read_result"
             | "web_history_read"
             | "topic_read"
@@ -356,6 +450,27 @@ pub async fn execute(
     let cwd = working(&task);
     let path = cwd.join(text(args, "path"));
     match name {
+        "read" if args.get("start_line").is_some() || args.get("line_count").is_some() => {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let start = args["start_line"].as_u64().unwrap_or(1);
+            let count = args["line_count"].as_u64().unwrap_or(u64::MAX);
+            ensure!(start > 0 && count > 0, "Line ranges begin at 1");
+            let mut reader = BufReader::new(tokio::fs::File::open(path).await?);
+            let mut skipped = Vec::new();
+            for _ in 1..start {
+                skipped.clear();
+                if reader.read_until(b'\n', &mut skipped).await? == 0 {
+                    return Ok(String::new());
+                }
+            }
+            let mut out = String::new();
+            for _ in 0..count {
+                if reader.read_line(&mut out).await? == 0 {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
         "read" => return Ok(tokio::fs::read_to_string(path).await?),
         "write" => {
             if let Some(p) = path.parent() {
@@ -574,11 +689,18 @@ pub fn validate(name: &str, schema: &V, input: &V) -> Result<V> {
                 for item in items{*item=validate(name,&property["items"],item)?;}
                 true
             }
+            "array" if property["items"]["type"]=="integer" => value.as_array().is_some_and(|items|{
+                items.len() as u64 <= property["maxItems"].as_u64().unwrap_or(u64::MAX) &&
+                items.iter().all(|item|item.as_u64().is_some_and(|n|n>=property["items"]["minimum"].as_u64().unwrap_or(0)))
+            }),
             "array" => value.as_array().is_some_and(|items| {
                 let n = items.len() as u64;
                 n >= property["minItems"].as_u64().unwrap_or(0)
                     && n <= property["maxItems"].as_u64().unwrap_or(u64::MAX)
-                    && items.iter().all(|item| item.is_string() && property["items"]["enum"]
+                    && items.iter().all(|item| item.as_str().is_some_and(|s|{
+                        let len=s.trim().chars().count() as u64;
+                        len>=property["items"]["minLength"].as_u64().unwrap_or(0) && s.chars().count() as u64 <= property["items"]["maxLength"].as_u64().unwrap_or(u64::MAX)
+                    }) && property["items"]["enum"]
                         .as_array().is_none_or(|values| values.contains(item)))
             }),
             _ => false,

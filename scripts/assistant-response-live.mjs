@@ -56,7 +56,7 @@ async function runScenario(scenario) {
   try {
     await runAgentSession(req, controller.signal, event => {
       if (event.type === 'delta' && event.text?.trim()) { firstVisibleMs ??= Date.now()-started; answer += event.text }
-      if (event.type === 'tool') { firstToolMs ??= Date.now()-started; controller.abort() }
+      if (event.type === 'tool') firstToolMs ??= Date.now()-started
     }, { cwd: dir, agentDir, sessionDir, activeTools: tools.map(t=>t.name), customTools: tools,
       compactionSettings: policy.compactionSettings,
       initialImages: scenario.image ? [{ type: 'image', mimeType: 'image/jpeg', data: (await readFile(scenario.image)).toString('base64') }] : [],
@@ -64,11 +64,14 @@ async function runScenario(scenario) {
     })
   } catch (e) { if (!controller.signal.aborted) error = String(e) }
   finally { clearTimeout(deadline) }
-  const row = { label: scenario.label, firstVisibleMs, firstToolMs, answer, error, wirePriorities, withinTwelveSeconds: typeof firstVisibleMs === 'number' && firstVisibleMs <= 12000, timings }
+  const firstActivityMs = Math.min(firstVisibleMs ?? Infinity, firstToolMs ?? Infinity)
+  const row = { label: scenario.label, firstVisibleMs, firstToolMs, answer, error, wirePriorities,
+    firstTextWithinTwentySeconds: firstVisibleMs <= 20000,
+    firstActivityWithinTwentySeconds: firstActivityMs <= 20000, timings }
   results.push(row)
   await writeFile(join(root, 'results.json'), JSON.stringify(results, null, 2), { mode: 0o600 })
   console.log(JSON.stringify(row))
 }
 if (process.env.SHUN_RESPONSE_CONCURRENT === '1') await Promise.all(scenarios.map(runScenario))
 else for (const scenario of scenarios) await runScenario(scenario)
-if (results.some(r=>r.error || (!r.firstVisibleMs && !r.firstToolMs))) process.exitCode=1
+if (results.some(r=>r.error || !r.firstActivityWithinTwentySeconds || !r.firstVisibleMs)) process.exitCode=1

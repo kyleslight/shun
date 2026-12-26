@@ -31,6 +31,8 @@ pub struct Live {
     pub queue: std::collections::VecDeque<V>,
 }
 pub struct State {
+    pub maintenance: maintenance::Queue,
+    pub prefixes: HashMap<String, session::Prefix>,
     pub tasks: HashMap<String, V>,
     pub config: V,
     pub active: HashMap<String, Live>,
@@ -106,6 +108,10 @@ impl State {
                     "updatedAt",
                     "archivedAt",
                     "purpose",
+                    "assistantPaused",
+                    "assignment",
+                    "assistantReport",
+                    "assistantFollowUps",
                     "parentTaskId",
                     "scheduleId",
                     "model",
@@ -175,6 +181,8 @@ impl State {
             .collect();
         Ok(Self {
             checkpoints,
+            maintenance: Default::default(),
+            prefixes: Default::default(),
             tasks,
             config,
             histories,
@@ -344,7 +352,15 @@ pub fn attach(id: &str, name: &str, bytes: &[u8]) -> Result<V> {
     let item = uid();
     let dir = home().join("attachments").join(id).join(&item);
     fs::create_dir_all(&dir)?;
-    let meta = json!({"id":item,"taskId":id,"name":Path::new(name).file_name().and_then(|s|s.to_str()).context("Invalid file name")?,"mimeType":mime,"kind":if mime.starts_with("image/"){"image"}else{"file"},"size":bytes.len()});
+    let mut meta = json!({"id":item,"taskId":id,"name":Path::new(name).file_name().and_then(|s|s.to_str()).context("Invalid file name")?,"mimeType":mime,"kind":if mime.starts_with("image/"){"image"}else{"file"},"size":bytes.len()});
+    if mime.starts_with("image/")
+        && let Ok((w, h)) = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()?
+            .into_dimensions()
+    {
+        meta["width"] = json!(w);
+        meta["height"] = json!(h);
+    }
     fs::write(dir.join("content"), bytes)?;
     save(dir.join("metadata.json"), &meta)?;
     Ok(meta)

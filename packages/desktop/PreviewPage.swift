@@ -108,6 +108,18 @@ private final class PreviewPage: NSObject, WKNavigationDelegate {
         """
         (()=>{
           if(document.querySelector('input[type=password]')) throw Error('auth_required');
+          // Preserve mixed simulator orientations on static image contact sheets.
+          const images=Array.from(document.body.children);
+          if (images.length && images.every(el=>el.tagName==='IMG') &&
+              !document.body.textContent.trim() && !document.scripts.length &&
+              ['flex','inline-flex','grid'].includes(getComputedStyle(document.body).display)) {
+            for (const img of images) {
+              if (getComputedStyle(img).objectFit==='fill') {
+                img.style.alignSelf='start';
+                img.style.objectFit='contain';
+              }
+            }
+          }
           const controls=window.__shunControls=Array.from(document.querySelectorAll('button,a,input,textarea,select,canvas,[role=button]')).slice(0,60);
           const resources=performance.getEntriesByType('resource');
           let storage={};try{storage={local:Object.keys(localStorage).slice(0,50),session:Object.keys(sessionStorage).slice(0,50)}}catch{}

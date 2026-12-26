@@ -145,6 +145,10 @@ impl Desktop {
             #[cfg(feature = "visual-check")]
             dock_height: px(149.),
             ui: chrome::Interface {
+                reactions: std::fs::read(shun_services::profile_dir().join("chat-reactions.json"))
+                    .ok()
+                    .and_then(|v| serde_json::from_slice(&v).ok())
+                    .unwrap_or_default(),
                 width: motion::restored_width(window),
                 ..Default::default()
             },
@@ -255,8 +259,13 @@ impl Desktop {
         self.running = false;
         self.progress_clock = None;
         self.scroll = ListState::new(0, ListAlignment::Top, px(250.));
+        let placeholder = if self.personal() {
+            "Message Shun…"
+        } else {
+            "Ask Shun anything…"
+        };
         let draft = self.drafts.entry(self.selected.clone()).or_insert_with(|| {
-            let draft = editor(cx, "Ask Shun anything…", true);
+            let draft = editor(cx, placeholder, true);
             cx.observe(&draft, |s, draft, cx| {
                 if s.drafts.get(&s.selected) == Some(&draft) {
                     s.refresh_slash(cx)
@@ -369,11 +378,33 @@ impl Desktop {
         } else {
             None
         };
+        let quote = self.ui.quotes.get(&self.selected);
+        let mut text = draft.content.to_string();
+        if let Some(quote) = quote {
+            text = format!("> {}\n\n{text}", quote.replace('\n', "\n> "));
+        }
         let _ = self
             .tx
-            .send(json!({"op":op,"id":self.selected,"mode":mode,"skill":self.palette.selected.get(&self.selected),"text":draft.content.to_string(),"files":self.ui.files.get(&self.selected).into_iter().flat_map(|f|f.items.iter().map(|i|&i.path)).collect::<Vec<_>>(),"workspace":self.ui.workspace}));
+            .send(json!({"op":op,"id":self.selected,"mode":mode,"skill":self.palette.selected.get(&self.selected),"text":text,"quote":quote,"files":self.ui.files.get(&self.selected).into_iter().flat_map(|f|f.items.iter().map(|i|&i.path)).collect::<Vec<_>>(),"workspace":self.ui.workspace}));
         cx.notify()
     }
+    fn refresh_visible_change(w: &mut Window, _cx: &mut Context<Self>) {
+        // A frame callback runs before paint. It cannot acknowledge presentation.
+        w.refresh();
+        #[cfg(target_os = "macos")]
+        {
+            plugin_host::invalidate_view(w);
+            w.spawn(_cx, async move |cx| {
+                // Settle the last frame even if the display link paused during arrival.
+                cx.background_executor().timer(std::time::Duration::from_millis(340)).await;
+                let _ = cx.update(|w, _| {
+                    w.refresh();
+                    plugin_host::invalidate_view(w);
+                });
+            }).detach();
+        }
+    }
+
     fn receive(&mut self, req: Value, mut result: Value, w: &mut Window, cx: &mut Context<Self>) {
         let id = field(&req, "id");
         let op = field(&req, "op");
@@ -787,6 +818,19 @@ impl Desktop {
                     json!({"op":"send","id":created,"text":req["text"],"skill":req["skill"],"files":req["files"]}),
                 );
             }
+            "retry" => {
+                self.pending.remove(&id);
+                if result.is_null() {
+                    self.error.insert(id.clone());
+                } else if id == self.selected {
+                    self.running = true;
+                }
+                if id == self.selected {
+                    self.request("update");
+                }
+                self.request("list");
+                cx.notify();
+            }
             "create" | "send" => {
                 self.pending.remove(&id);
                 if result.is_null() {
@@ -798,8 +842,22 @@ impl Desktop {
                     if self.palette.selected.get(&id) == Some(&req["skill"]) {
                         self.palette.selected.remove(&id);
                     }
+                    let original = field(&req, "text");
+                    let draft_text = if let Some(quote) = req["quote"].as_str() {
+                        if self.ui.quotes.get(&id).is_some_and(|q| q == quote) {
+                            self.ui.quotes.remove(&id);
+                            if let Some(draft) = self.drafts.get(&id) {
+                                draft.update(cx, |input, cx| input.replying(false, cx));
+                            }
+                        }
+                        original
+                            .strip_prefix(&format!("> {}\n\n", quote.replace('\n', "\n> ")))
+                            .unwrap_or(&original)
+                    } else {
+                        &original
+                    };
                     if let Some(draft) = self.drafts.get(&id)
-                        && req["text"] == draft.read(cx).content.as_ref()
+                        && draft_text == draft.read(cx).content.as_ref()
                     {
                         draft.update(cx, |v, cx| v.reset(w, cx))
                     }
@@ -854,7 +912,11 @@ impl Desktop {
                     if !self.running && result["activeRun"].is_string() {
                         self.preview_presented = false;
                     }
+                    let finished = self.running && !result["activeRun"].is_string();
                     self.running = result["activeRun"].is_string();
+                    if finished || (op == "update" && !self.running && from < self.turns.len()) {
+                        Self::refresh_visible_change(w, cx);
+                    }
                     if self.running && self.turns.iter().rev().any(|t| t["waiting"] == "now") {
                         self.progress_clock.get_or_insert_with(|| {
                             cx.spawn(async move |this, cx| {
@@ -900,7 +962,9 @@ impl Desktop {
                         .iter()
                         .rposition(|t| t["role"] == "user")
                         .map(|offset| old_len + offset);
-                    self.exchange = if op == "open" {
+                    self.exchange = if self.personal() {
+                        None
+                    } else if op == "open" {
                         self.running
                             .then(|| self.turns.iter().rposition(|t| t["role"] == "user"))
                             .flatten()
@@ -1002,7 +1066,7 @@ impl Desktop {
                             self.scroll
                                 .splice(old.min(new)..old, new.saturating_sub(old));
                         }
-                        if sent.is_some() && sent == self.exchange {
+                        if sent.is_some() && (self.personal() || sent == self.exchange) {
                             self.scroll.set_follow_mode(FollowMode::Tail);
                         }
                     }
@@ -1358,8 +1422,10 @@ fn main() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let bounds = Bounds::centered(None, size(px(1440.), px(920.)), cx);
+        let idle_probe = cfg!(feature = "visual-check") && std::env::args().any(|a| a == "--idle-check");
         cx.open_window(
             WindowOptions {
+                focus: !idle_probe,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Shun".into()),
@@ -1375,7 +1441,7 @@ fn main() {
                     let input = view.read(cx).drafts[""].clone();
                     w.on_next_frame(move |w, cx| editor::verify(input, w, cx));
                 }
-                if std::env::args().any(|a| a == "--probe") {
+                if !idle_probe && std::env::args().any(|a| a == "--probe") {
                     let editor = view.read(cx).drafts[""].clone();
                     w.on_next_frame(move |w, cx| {
                         #[cfg(feature = "visual-check")]
@@ -1414,6 +1480,6 @@ fn main() {
             },
         )
         .detach_and_log_err(cx);
-        cx.activate(true);
+        if !idle_probe { cx.activate(true); }
     });
 }

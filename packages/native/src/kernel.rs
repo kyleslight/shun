@@ -1,5 +1,6 @@
 use crate::text;
 use anyhow::Result;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use serde_json::{Value as V, json};
 
 pub type Update<'a> = dyn FnMut(&str, V) -> Result<()> + Send + 'a;
@@ -15,27 +16,16 @@ pub trait Host: Sync {
 pub async fn drive(host: &impl Host, session: &mut Vec<V>, mut input: String) -> Result<()> {
     loop {
         let reply = host.complete(session).await?;
-        let calls = reply["tool_calls"].as_array().cloned().unwrap_or_default();
+        let calls = reply["tool_calls"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let done = calls.is_empty();
+        let results = execute_calls(host, calls).await?;
         let start = session.len();
         session.push(reply);
-        // A non-parallel tool is a barrier. Emit completions as they arrive,
-        // but commit each group in model order. Dropping drive cancels all children.
-        let mut rest = calls.as_slice();
-        while !rest.is_empty() {
-            let count = rest
-                .iter()
-                .take(6)
-                .take_while(|c| host.parallel(text(&c["function"], "name")))
-                .count()
-                .max(1);
-            let (batch, tail) = rest.split_at(count);
-            let results =
-                futures_util::future::try_join_all(batch.iter().map(|c| execute_call(host, c)))
-                    .await?;
-            session.extend(results);
-            rest = tail;
-        }
-        let next = host.checkpoint(&input, &session[start..], calls.is_empty())?;
+        session.extend(results);
+        let next = host.checkpoint(&input, &session[start..], done)?;
         input.clear();
         if let Some(q) = next {
             input = text(&q, "messageId").to_owned();
@@ -43,10 +33,45 @@ pub async fn drive(host: &impl Host, session: &mut Vec<V>, mut input: String) ->
             host.emit(
                 json!({"type":"input-delivery","inputDelivery":{"messageId":q["messageId"],"state":"consumed"}}),
             )?
-        } else if calls.is_empty() {
+        } else if done {
             return Ok(());
         }
     }
+}
+
+// Poll only task-owned futures. A slow read occupies one slot, never the
+// whole queue. Exclusive calls fence both sides of a parallel group.
+async fn execute_calls(host: &impl Host, mut calls: &[V]) -> Result<Vec<V>> {
+    let mut results = vec![V::Null; calls.len()];
+    let mut offset = 0;
+    while !calls.is_empty() {
+        let count = calls
+            .iter()
+            .take_while(|c| host.parallel(text(&c["function"], "name")))
+            .count()
+            .max(1);
+        let (group, rest) = calls.split_at(count);
+        if count == 1 {
+            results[offset] = execute_call(host, &group[0]).await?;
+        } else {
+            let mut pending = stream::iter(
+                group
+                    .iter()
+                    .enumerate()
+                    .map(|(i, call)| async move {
+                        execute_call(host, call).await.map(|result| (i, result))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .buffer_unordered(10);
+            while let Some((i, result)) = pending.try_next().await? {
+                results[offset + i] = result;
+            }
+        }
+        calls = rest;
+        offset += count;
+    }
+    Ok(results)
 }
 
 async fn execute_call(host: &impl Host, call: &V) -> Result<V> {
@@ -61,14 +86,22 @@ async fn execute_call(host: &impl Host, call: &V) -> Result<V> {
         })
         .await;
     tool["state"] = json!(if result.is_ok() { "done" } else { "error" });
-    let output = result
-        .unwrap_or_else(|e| e.to_string())
-        .chars()
-        .take(64000)
-        .collect::<String>();
+    let failed = result.is_err();
+    let raw = result.unwrap_or_else(|e| e.to_string());
+    let mut chars = raw.chars();
+    let output: String = chars.by_ref().take(64000).collect();
+    let truncated = chars.next().is_some();
+    let mut receipt = json!({"role":"tool","tool_call_id":call["id"],"content":output});
+    if failed {
+        receipt["failed"] = json!(true);
+    }
+    if truncated {
+        receipt["truncated"] = json!(true);
+        tool["truncated"] = json!(true);
+    }
     tool["output"] = json!(output);
     host.emit(json!({"type":"tool","tool":tool}))?;
-    Ok(json!({"role":"tool","tool_call_id":call["id"],"content":output}))
+    Ok(receipt)
 }
 
 #[cfg(test)]
@@ -110,6 +143,7 @@ mod tests {
                 std::future::pending::<()>().await
             }
             match name {
+                "long" => return Ok("字".repeat(64001)),
                 "one" => self.ready.notified().await,
                 "two" => {
                     self.ready.notify_one();
@@ -124,10 +158,55 @@ mod tests {
                 assert_eq!(m.len(), 5);
                 assert_eq!(m[1]["tool_call_id"], "one");
                 assert_eq!(m[2]["content"], "partial failure");
+                assert_eq!(m[2]["failed"], true);
+                assert!(m[1].get("failed").is_none());
             }
             Ok(None)
         }
     }
+    #[tokio::test]
+    async fn incomplete_output_has_explicit_status() {
+        let host = Fixture {
+            block: false,
+            events: Default::default(),
+            ready: Default::default(),
+        };
+        let result = execute_call(
+            &host,
+            &json!({"id":"x","function":{"name":"long","arguments":"{}"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["truncated"], true);
+        assert_eq!(text(&result, "content").chars().count(), 64000);
+    }
+    #[tokio::test]
+    async fn a_free_slot_admits_the_next_read_before_the_slowest_finishes() {
+        let host = Fixture {
+            block: false,
+            events: Default::default(),
+            ready: Default::default(),
+        };
+        let ids = [
+            "one", "a", "b", "c", "d", "e", "f", "g", "h", "i", "two", "barrier",
+        ];
+        let calls = ids.map(|id| json!({"id":id,"function":{"name":id,"arguments":"{}"}}));
+        // Only the eleventh call releases the first one.
+        let results = tokio::time::timeout(Duration::from_secs(2), execute_calls(&host, &calls))
+            .await
+            .unwrap()
+            .unwrap();
+        for (result, id) in results.iter().zip(ids) {
+            assert_eq!(result["tool_call_id"], id);
+        }
+        let events = host.events.lock().unwrap();
+        assert!(events.ends_with(&[
+            "one done".into(),
+            "barrier running".into(),
+            "barrier done".into()
+        ]));
+    }
+
     #[tokio::test]
     async fn parallel_completion_order_never_changes_transcript_or_crosses_barriers() {
         for block in [false, true] {

@@ -101,6 +101,8 @@ pub(super) struct Interface {
     pub transition: Option<motion::Transition>,
     pub anchor: Point<Pixels>,
     pub nav_id: String,
+    pub reactions: HashMap<String, String>,
+    pub quotes: HashMap<String, String>,
 }
 
 fn button_base(id: impl Into<ElementId>, size: f32) -> Stateful<Div> {
@@ -656,15 +658,7 @@ impl Desktop {
                                     .rounded_full()
                                     .bg(crate::theme::color(0x76ad91)),
                             )
-                            .child(
-                                if self.running
-                                    && self.turns.iter().any(|turn| turn["waiting"] == "now")
-                                {
-                                    theme::label("Thinking")
-                                } else {
-                                    "Shun"
-                                },
-                            ),
+                            .child("Shun"),
                     ),
             );
         } else if let Some(t) = self.current() {
@@ -1159,6 +1153,34 @@ impl Desktop {
             .border_1()
             .border_color(crate::theme::color(0x313131))
             .rounded(px(15.));
+        if let Some(quote) = self.ui.quotes.get(&self.selected) {
+            let strip = div().relative();
+            #[cfg(feature = "visual-check")]
+            let strip = strip.child(visual::measure(&visual::QUOTE));
+            composer = composer.child(
+                strip
+                    .flex()
+                    .items_center()
+                    .mx(px(14.))
+                    .mt(px(10.))
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .text_color(theme::color(0xababab))
+                    .child(icon!("message-circle", 13.))
+                    .child(div().min_w_0().max_w(px(168.)).truncate().child(format!(
+                        "“{}”",
+                        quote.split_whitespace().collect::<Vec<_>>().join(" ")
+                    )))
+                    .child(button("cancel-quote", 22.).child(icon!("x", 13.)).on_click(
+                        cx.listener(|s, _, w, cx| {
+                            s.ui.quotes.remove(&s.selected);
+                            Self::refresh_visible_change(w, cx);
+                            s.drafts[&s.selected].update(cx, |input, cx| input.replying(false, cx));
+                            cx.notify()
+                        }),
+                    )),
+            );
+        }
         if let Some(skill) = self.palette.selected.get(&self.selected) {
             composer = composer.child(
                 div().flex().child(
@@ -1178,21 +1200,64 @@ impl Desktop {
         {
             composer = composer.child(self.file_strip(files, w, cx))
         }
+        let chat = self.personal();
+        let editor = div()
+            .text_color(theme::color(0xeeeeee))
+            .overflow_hidden()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|s, _, w, cx| s.drafts[&s.selected].focus_handle(cx).focus(w, cx)),
+            )
+            .child(input);
         let mut bar = div()
-            .h(px(38.))
             .flex()
             .px(px(8.))
-            .pb(px(8.))
-            .items_center()
             .gap(px(5.))
             .text_size(px(12.))
             .text_color(crate::theme::color(0x929292))
             .child(
                 button("attach", 30.)
-                    .child(icon!("paperclip", 15.))
-                    .on_click(cx.listener(|s, _, _, cx| s.picker(true, cx))),
-            )
-            .child(div().flex_1());
+                    .child(if chat {
+                        icon!("plus", 19.)
+                    } else {
+                        icon!("paperclip", 15.)
+                    })
+                    .on_click(cx.listener(|s, e: &ClickEvent, _, cx| {
+                        if s.personal() {
+                            s.ui.anchor = e.position();
+                            s.panel("chat-add", cx)
+                        } else {
+                            s.picker(true, cx)
+                        }
+                    })),
+            );
+        if chat && self.ui.quotes.contains_key(&self.selected) {
+            composer = composer
+                .rounded(px(18.))
+                .child(editor.px(px(14.)).py(px(7.)).min_h(px(40.)));
+            bar = bar.items_center().pb(px(8.)).child(div().flex_1());
+        } else if chat {
+            composer = composer.rounded(px(23.)).bg(theme::color(0x242424));
+            bar = bar
+                .items_end()
+                .py(px(7.))
+                .child(editor.min_w_0().flex_1().py(px(4.5)));
+        } else {
+            composer = composer.child(
+                editor
+                    .min_h(px(67.))
+                    .pb(px(8.))
+                    .flex_none()
+                    .pt(px(14.))
+                    .px(px(16.)),
+            );
+            bar = bar
+                .h(px(38.))
+                .pb(px(8.))
+                .items_center()
+                .child(div().flex_1());
+        }
         if !self.personal() && m.is_object() {
             let percent = m["percent"].as_f64().unwrap_or_default() as f32;
             bar = bar.child(
@@ -1244,20 +1309,22 @@ impl Desktop {
             );
         }
         bar = bar
-            .child(
-                button("models", 30.)
-                    .w_auto()
-                    .max_w(px(240.))
-                    .px(px(8.))
-                    .gap(px(6.))
-                    .child(div().min_w_0().truncate().child(if model.is_empty() {
-                        "Set up model".into()
-                    } else {
-                        model
-                    }))
-                    .child(icon!("chevron-down", 14.))
-                    .on_click(cx.listener(|s, _, _, cx| s.panel("models", cx))),
-            )
+            .when(!chat, |bar| {
+                bar.child(
+                    button("models", 30.)
+                        .w_auto()
+                        .max_w(px(240.))
+                        .px(px(8.))
+                        .gap(px(6.))
+                        .child(div().min_w_0().truncate().child(if model.is_empty() {
+                            "Set up model".into()
+                        } else {
+                            model
+                        }))
+                        .child(icon!("chevron-down", 14.))
+                        .on_click(cx.listener(|s, _, _, cx| s.panel("models", cx))),
+                )
+            })
             .child(
                 div()
                     .id("send")
@@ -1267,7 +1334,7 @@ impl Desktop {
                     .justify_center()
                     .w(px(31.))
                     .h(px(30.))
-                    .rounded(px(9.))
+                    .rounded(px(if chat { 16. } else { 9. }))
                     .bg(rgb(if enabled || self.running {
                         if theme::light() { 0x242424 } else { 0xe5e5e5 }
                     } else if theme::light() {
@@ -1290,6 +1357,18 @@ impl Desktop {
                             )
                         },
                         |d| {
+                            if chat && self.pending.contains(&self.selected) {
+                                return d.child(
+                                    div().w(px(16.)).h(px(2.)).rounded_full().overflow_hidden()
+                                        .bg(theme::color(0x575757))
+                                        .child(div().h_full().rounded_full()
+                                            .bg(theme::color(0xe0e0e0))
+                                            .with_animation("personal-sending",
+                                                Animation::new(std::time::Duration::from_millis(520)).repeat(),
+                                                |bar, t| bar.w(px(16. * t))
+                                            )),
+                                );
+                            }
                             d.child(icon!("arrow-up", 18.).text_color(rgb(if enabled {
                                 if theme::light() { 0xffffff } else { 0x111111 }
                             } else if theme::light() {
@@ -1341,27 +1420,7 @@ impl Desktop {
                     }
                 }))
             })
-            .child(
-                composer
-                    .child(
-                        div()
-                            .min_h(px(67.))
-                            .pb(px(8.))
-                            .flex_none()
-                            .overflow_hidden()
-                            .pt(px(14.))
-                            .px(px(16.))
-                            .cursor_text()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|s, _, w, cx| {
-                                    s.drafts[&s.selected].focus_handle(cx).focus(w, cx)
-                                }),
-                            )
-                            .child(input),
-                    )
-                    .child(bar),
-            )
+            .child(composer.child(bar))
             .children(menu)
     }
     pub fn matches(&self) -> &[Value] {
@@ -2083,6 +2142,105 @@ impl Desktop {
                     card = card.child(theme::label("Checking project…"));
                 }
             }
+            "message-actions" | "chat-add" => {
+                let mut pos = menu_position(
+                    self.ui.anchor,
+                    width,
+                    height,
+                    if key == "chat-add" { 2 } else { 4 },
+                );
+                if key == "message-actions" {
+                    pos.x = pos.x.min(px((width - 274.).max(6.)));
+                }
+                layer = layer.pt(pos.y).pl(pos.x);
+                card = card.w(px(168.)).rounded(px(9.)).p(px(4.)).gap_0();
+                if key == "chat-add" {
+                    card = card
+                        .child(
+                            menu_row("add-file")
+                                .child(icon!("paperclip", 14.))
+                                .child(theme::tr("Attach files", "添加文件"))
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    s.close_panel(w, cx);
+                                    s.picker(true, cx)
+                                })),
+                        )
+                        .child(
+                            menu_row("choose-model")
+                                .child(icon!("sliders-horizontal", 14.))
+                                .child(theme::tr("Choose model", "选择模型"))
+                                .on_click(cx.listener(|s, _, _, cx| s.panel("models", cx))),
+                        );
+                } else {
+                    card = card
+                        .w(px(264.))
+                        .p(px(8.))
+                        .rounded(px(16.))
+                        .bg(theme::color(0x292929));
+                    if !field(&self.ui.data, "text").is_empty() {
+                        let mut reactions = div().flex().justify_between().mb(px(4.));
+                        for (i, emoji) in ["🩷", "👍", "👎", "‼️", "😂", "✅", "👀"]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            let key = field(&self.ui.data, "reaction");
+                            let selected = self.ui.reactions.get(&key).is_some_and(|v| v == emoji);
+                            reactions = reactions.child(
+                                button(("react", i), 34.)
+                                    .rounded_full()
+                                    .text_size(px(18.))
+                                    .when(selected, |d| d.bg(theme::color(0x393939)))
+                                    .child(emoji)
+                                    .on_click(cx.listener(move |s, _, w, cx| {
+                                        if selected {
+                                            s.ui.reactions.remove(&key);
+                                        } else {
+                                            s.ui.reactions.insert(key.clone(), emoji.into());
+                                        }
+                                        let _ = s.tx.send(
+                                            json!({"op":"save-reactions","items":s.ui.reactions}),
+                                        );
+                                        s.close_panel(w, cx)
+                                    })),
+                            );
+                        }
+                        card = card.child(reactions).child(
+                            {
+                                let button = menu_row("reply-message").relative();
+                                #[cfg(feature = "visual-check")]
+                                let button = button.child(visual::measure(&visual::REPLY));
+                                button
+                            }
+                            .text_size(px(13.))
+                            .child("↩")
+                            .child(theme::tr("Reply", "回复"))
+                            .on_click(cx.listener(|s, _, w, cx| {
+                                let text = field(&s.ui.data, "text");
+                                let mut quote: String = text.chars().take(320).collect();
+                                if quote.len() < text.len() {
+                                    quote.push('…');
+                                }
+                                s.ui.quotes.insert(s.selected.clone(), quote);
+                                s.drafts[&s.selected]
+                                    .update(cx, |input, cx| input.replying(true, cx));
+                                s.close_panel(w, cx);
+                                Self::refresh_visible_change(w, cx);
+                            })),
+                        );
+                        card = card.child(
+                            menu_row("copy-message")
+                                .text_size(px(13.))
+                                .child(icon!("copy", 14.))
+                                .child(theme::tr("Copy", "复制"))
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    let text = field(&s.ui.data, "text");
+                                    s.close_panel(w, cx);
+                                    s.copy_content(text, None, cx)
+                                })),
+                        );
+                    }
+                }
+            }
             "task" | "actions" | "project-actions" => {
                 let project = key == "project-actions";
                 let pos = menu_position(self.ui.anchor, width, height, if project { 4 } else { 3 });
@@ -2200,6 +2358,8 @@ impl Desktop {
                     !matches!(
                         key,
                         "actions"
+                            | "message-actions"
+                            | "chat-add"
                             | "task"
                             | "project-actions"
                             | "project-delete"

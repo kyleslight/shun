@@ -593,3 +593,25 @@ fn research_width_retargets_without_jumping() {
         1.
     );
 }
+
+pub fn typing() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, w, _| {
+            let phase = research_phase(Instant::now(), 1.25);
+            for n in 0..3 {
+                let t = (phase - n as f32 * 0.14).rem_euclid(1.);
+                let pulse = (t.min(0.5) * std::f32::consts::TAU).sin();
+                let mut ink = theme::color(0xababab);
+                ink.a = 0.5 + 0.45 * pulse;
+                let origin = bounds.origin + point(px(1. + n as f32 * 9.), px(9. - 3. * pulse));
+                w.paint_quad(
+                    fill(Bounds::new(origin, size(px(5.), px(5.))), ink).corner_radii(px(2.5)),
+                );
+            }
+            w.request_animation_frame();
+        },
+    )
+    .w(px(25.))
+    .h(px(21.))
+}

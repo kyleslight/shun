@@ -155,6 +155,7 @@ impl Preview {
                         .id("image-content")
                         .absolute()
                         .left(origin.x)
+                        .on_mouse_down(MouseButton::Right, crate::preview::image_menu(self.path.clone()))
                         .top(origin.y)
                         .w(sz.width)
                         .h(sz.height)
@@ -211,4 +212,19 @@ fn preview_preserves_small_images_and_fits_both_axes() {
     assert_eq!(fit((214., 360.), 1440., 920.), (214., 360.));
     assert_eq!(fit((1000., 2000.), 1440., 920.), (440., 880.));
     assert_eq!(fit((2800., 1000.), 1440., 920.), (1400., 500.));
+}
+
+pub fn image_menu(path: PathBuf) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) {
+    move |_, _, cx| {
+        cx.stop_propagation();
+        #[cfg(target_os = "macos")]
+        if let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+            unsafe extern "C" {
+                fn shun_image_menu(path: *const std::ffi::c_char, chinese: i32);
+            }
+            unsafe { shun_image_menu(path.as_ptr(), i32::from(theme::chinese())) }
+        }
+        #[cfg(not(target_os = "macos"))]
+        cx.reveal_path(&path);
+    }
 }

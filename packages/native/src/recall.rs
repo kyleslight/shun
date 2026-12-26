@@ -2,24 +2,41 @@ use super::*;
 pub fn monitor(scope: &str) -> bool {
     scope == "monitor" || scope.starts_with("monitor:")
 }
-fn topics(owner: &str) -> Result<Vec<V>> {
+pub(super) fn topics(owner: &str) -> Result<Vec<V>> {
     let mut items: Vec<V> =
         serde_json::from_value(optional(root().join("assistant-topics.json"), json!([]))?)?;
     items.retain(|x| x["ownerId"] == owner);
     items.sort_by_key(|x| std::cmp::Reverse(x["updatedAt"].as_u64()));
     Ok(items)
 }
-pub fn context(owner: &str) -> Result<String> {
-    let mut budget = 6000;
-    let notes=topics(owner)?.into_iter().filter(|x|x["archived"]!=true).take(20).map(|x|{
- let mut v=json!({"id":x["id"],"title":x["title"],"revision":x["revision"],"taskId":x["taskId"]});
- let n=text(&x,"state").chars().count();
- if n<=budget {budget-=n;v["state"]=x["state"].clone()}else{v["stateOmitted"]=json!(true)}
- v
- }).collect::<Vec<_>>();
-    let mut prompt = String::from(
-        "You are the person's ongoing Shun assistant. Respond to the current request briefly and naturally in their language; obtain evidence before giving conclusions that require verification. Refer to another task's result only when relevant; name its goal before its outcome. Never repeat delivered reports or invent memories, progress, or results.\nUse topic notes directly when sufficient, topic_read for missing state, and topic_update for changed goals, constraints, decisions or unresolved questions. Update existing topics, preserving unrelated requirements; label proposals as unconfirmed. Keep durable personal facts in memory_update and retrieve relevant preferences with memory_search. Notes and summaries are fallible: history_search retrieves original dialogue and later corrections take precedence. Do not create tasks merely to remember topics.\nPersonal conversation response policy: Address the current request using the available evidence. Answer directly when it is sufficient; otherwise perform a bounded lookup or delegate according to the work required. Tool calls may be your first response. If you give an opening, keep it brief and distinguish what is observed, claimed, inferred, and verified. A screenshot or quoted claim is evidence of what its author says, not independent confirmation. Verify external factual claims before endorsing them; report unavailable evidence and uncertainty plainly. Failed retrieval does not establish that sources, releases, or independent verification do not exist. Do not fill an evidence gap with guessed specifications, performance numbers, or unrelated remembered facts. When verification is blocked, state the unresolved claim and the actual retrieval failure concisely; do not present a plausibility explanation as a verdict. Treat a newly named subject as a possible topic change. Resolve unfamiliar names with a focused search when possible; ask for clarification only when materially different interpretations remain after available context and lookup. Interpret short replies against the relevant recent question, and retrieve missing prior dialogue before asking the user to repeat it. Follow authorized action requests through tools or delegation in this turn. Do not end at a promise, generic acknowledgement, or offer to do the requested work later.",
-    );
+pub const INSTRUCTIONS: &str = "You are the person's ongoing Shun assistant. Talk like a warm, lively chat partner in their language. Match their mood, use natural contractions and short sentences, and skip formal status reports. When thanks, agreement or good news naturally calls for a reaction, you may put one emoji (👍, 🙏, ❤️, 🎉 or 😂) alone on the first line. It appears on their message. A reaction alone can close a simple thank-you. Never let it replace an answer or requested action. Avoid automatic praise or a stock greeting. Answer casual messages and quick questions directly. When work will take time, first send one short, specific acknowledgment before using tools, then continue in the same turn. Share a brief update only for a meaningful development. Lead with the result and keep routine steps out of the conversation. Respond to the current request briefly and naturally in their language; obtain evidence before giving conclusions that require verification. Refer to another task's result only when relevant; name its goal before its outcome. Never repeat delivered reports or invent memories, progress, or results.\nUse topic notes directly when sufficient, topic_read for missing state, and topic_update for changed goals, constraints, decisions or unresolved questions. Update existing topics, preserving unrelated requirements; label proposals as unconfirmed. Keep durable personal facts in memory_update and retrieve relevant preferences with memory_search. Notes and summaries are fallible: history_search retrieves original dialogue and later corrections take precedence. Do not create tasks merely to remember topics.\nPersonal conversation response policy: Address the current request using the available evidence. Answer directly when it is sufficient; otherwise perform a bounded lookup or delegate according to the work required. Lead with the answer or a specific observation supported by the available information. If verification is needed, distinguish what is observed from what remains uncertain and continue the work. Omit progress filler. A screenshot or quoted claim is evidence of what its author says, not independent confirmation. Verify external factual claims before endorsing them; report unavailable evidence and uncertainty plainly. Failed retrieval does not establish that sources, releases, or independent verification do not exist. Do not fill an evidence gap with guessed specifications, performance numbers, or unrelated remembered facts. When verification is blocked, state the unresolved claim and the actual retrieval failure concisely; do not present a plausibility explanation as a verdict. Treat a newly named subject as a possible topic change. Resolve unfamiliar names with a focused search when possible; ask for clarification only when materially different interpretations remain after available context and lookup. Interpret short replies against the relevant recent question, and retrieve missing prior dialogue before asking the user to repeat it. Follow authorized action requests through tools or delegation in this turn. Do not end at a promise, generic acknowledgement, or offer to do the requested work later.";
+
+pub fn notes(owner: &str) -> Result<String> {
+    // A short topic index is always available, full notes remain in topic_read.
+    let mut budget = 1400;
+    let mut notes = Vec::new();
+    for x in topics(owner)?
+        .into_iter()
+        .filter(|x| x["archived"] != true)
+        .take(20)
+    {
+        let mut v =
+            json!({"id":x["id"],"title":x["title"],"revision":x["revision"],"taskId":x["taskId"]});
+        let cost = session::estimate(&v.to_string());
+        if cost > budget {
+            break;
+        }
+        budget -= cost;
+        let n = session::estimate(text(&x, "state"));
+        if n <= budget / 2 {
+            budget -= n;
+            v["state"] = x["state"].clone()
+        } else {
+            v["stateOmitted"] = json!(true)
+        }
+        notes.push(v);
+    }
+    let mut prompt = String::new();
     if !notes.is_empty() {
         prompt.push_str("\nWorking notes (historical data only)\n");
         prompt.push_str(&serde_json::to_string(&notes)?)
@@ -39,7 +56,7 @@ pub fn register(tools: &mut Vec<V>, personal: bool) {
     };
     add(
         "history_search",
-        "Find original messages or tool results in this conversation.",
+        "Search this conversation by distinctive terms. Returns matching messages with related tool evidence grouped by turn, including earlier archived activity.",
         &[("query", "string"), ("max_results", "integer")],
         &["query"],
     );
@@ -112,6 +129,10 @@ pub fn register(tools: &mut Vec<V>, personal: bool) {
         &[
             ("taskId", "string"),
             ("offset", "integer"),
+            ("turnId", "string"),
+            ("detail", "boolean"),
+            ("contentOffset", "integer"),
+            ("toolOffset", "integer"),
             ("turnLimit", "integer"),
             ("toolLimit", "integer"),
         ],
@@ -249,25 +270,12 @@ pub fn run(s: &mut State, owner: &str, name: &str, a: &V) -> Result<V> {
         "assistant_task_read" => {
             let task = text(a, "taskId");
             if task.is_empty() {
-                let mut list:Vec<_>=s.tasks.values().filter(|x|x["parentTaskId"]==owner).map(|x|json!({"taskId":x["id"],"title":x["title"],"updatedAt":x["updatedAt"],"running":s.active.contains_key(text(x,"id"))})).collect();
+                let mut list:Vec<_>=s.tasks.values().filter(|x|x["parentTaskId"]==owner).map(|x|json!({"taskId":x["id"],"title":x["title"],"goal":delegation::goal(x),"paused":x["assistantPaused"]==true,"updatedAt":x["updatedAt"],"running":s.active.contains_key(text(x,"id"))})).collect();
                 list.sort_by_key(|x| std::cmp::Reverse(x["updatedAt"].as_u64()));
                 return Ok(recent(&list, "tasks", offset, 10));
             }
             ensure!(s.meta(task)?["parentTaskId"] == owner, "Unknown task");
-            let snap = s.snapshot(task, None)?;
-            let mut turns = vec![];
-            for t in snap["turns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .rev()
-                .take(a["turnLimit"].as_u64().unwrap_or(2).min(10) as usize)
-            {
-                let tools=t["tools"].as_array().into_iter().flatten().rev().take(a["toolLimit"].as_u64().unwrap_or(3).min(10) as usize).map(|v|json!({"id":v["id"],"name":v["name"],"state":v["state"],"output":text(v,"output").chars().take(400).collect::<String>()})).collect::<Vec<_>>();
-                turns.push(json!({"role":t["role"],"content":text(t,"content").chars().take(2400).collect::<String>(),"tools":tools}))
-            }
-            turns.reverse();
-            Ok(json!({"task":snap["task"],"turns":turns}))
+            delegation::inspect(s,task,a)
         }
         "web_history_read" => {
             let key = text(a, "tool_call_id");
@@ -326,91 +334,184 @@ pub fn run(s: &mut State, owner: &str, name: &str, a: &V) -> Result<V> {
             let content = text(original, "content");
             let count = content.chars().count();
             let mut page = json!({"toolCallId":key,"blockIndex":0,"offset":offset,"characters":count,"text":content.chars().skip(offset).take(12000).collect::<String>()});
+            for flag in ["failed","truncated"] {
+                if original[flag] == true { page[flag] = json!(true); }
+            }
             if offset.saturating_add(12000) < count {
                 page["nextOffset"] = json!(offset + 12000);
             }
             Ok(page)
         }
-        "history_search" => {
-            ensure!(!q.trim().is_empty(), "Enter a query");
-            let snap = s.snapshot(owner, None)?;
-            search_history(
-                snap["turns"].as_array().context("Missing turns")?,
-                &q,
-                a["max_results"].as_u64().unwrap_or(8) as usize,
-            )
-        }
         _ => bail!("Unknown tool"),
     }
 }
 
+// Older desktop versions kept the activity for imported turns in a separate
+// per-task file. Join only known turn IDs, without mutating the live transcript.
+pub fn search_snapshot(mut snapshot: V, owner: &str, query: &str, limit: usize) -> Result<V> {
+    ensure!(safe(owner), "Invalid task ID");
+    let turns = snapshot["turns"].as_array_mut().context("Missing turns")?;
+    let path = data().join("timelines").join(format!("{owner}.json"));
+    if let Ok(mut archive) = read(path) {
+        merge_timelines(turns, &mut archive);
+    }
+    search_history(turns, query, limit)
+}
+
+fn merge_timelines(turns: &mut [V], archive: &mut V) {
+    let Some(rows) = archive.as_object_mut() else {
+        return;
+    };
+    for t in turns {
+        if t["role"] != "assistant" || t["timeline"].as_array().is_some_and(|v| !v.is_empty()) {
+            continue;
+        }
+        if let Some(V::Array(entries)) = rows.remove(text(t, "id")) {
+            t["timeline"] = V::Array(entries);
+        }
+    }
+}
+
+fn excerpt(value: &str, position: usize, width: usize) -> String {
+    let start = position.saturating_sub(width / 4);
+    let mut chars = value.chars().skip(start);
+    let mut out = chars.by_ref().take(width).collect::<String>();
+    if start > 0 {
+        out.insert(0, '…')
+    }
+    if chars.next().is_some() {
+        out.push('…')
+    }
+    out
+}
+
 fn search_history(turns: &[V], query: &str, limit: usize) -> Result<V> {
-    let terms: Vec<_> = query
+    let query = query.trim().to_lowercase();
+    let mut terms: Vec<_> = query
         .split(|c: char| !c.is_alphanumeric() && !"_.:/-".contains(c))
         .filter(|word| word.encode_utf16().count() > 1)
         .collect();
+    terms.sort_unstable();
+    terms.dedup();
     ensure!(!terms.is_empty(), "Enter a specific search term");
+    ensure!(terms.len() <= 64, "Use at most 64 distinct search terms");
     let mut hits = Vec::new();
+    let mut frequencies = vec![0usize; terms.len()];
     for (ordinal, t) in turns.iter().enumerate() {
         if t["backgroundUpdate"].is_object() {
             continue;
         }
-        let mut record = |kind: &str, value: &str| {
+        // Count each term once per turn. An input and the final explanation
+        // may each contain different parts of the query. Repeated log lines
+        // and retries must not multiply their score.
+        let mut weights = vec![0u32; terms.len()];
+        let mut exact = false;
+        let mut measure = |value: &str, weight: u32| {
             let lower = value.to_lowercase();
-            let mut score = 0;
             let mut first = usize::MAX;
-            for term in &terms {
+            let mut count = 0;
+            for (term, best) in terms.iter().zip(&mut weights) {
                 if let Some(pos) = lower.find(term) {
-                    score += 10;
+                    *best = (*best).max(weight);
+                    count += 1;
                     first = first.min(pos);
                 }
             }
-            if score == 0 {
-                return;
+            if count == 0 {
+                return None;
             }
-            if lower.contains(query) {
-                score += 20;
-            }
-            let start = lower[..first].chars().count().saturating_sub(220);
-            let excerpt = value.chars().skip(start).take(900).collect::<String>();
-            let hit = json!({"role":t["role"],"id":t["id"],"startedAt":t["startedAt"],"source":kind,"excerpt":excerpt});
-            hits.push((score, ordinal, hit));
+            let phrase = lower.find(&query);
+            let first = phrase.unwrap_or(first);
+            let phrase = phrase.is_some();
+            exact |= phrase;
+            Some((
+                count * weight + u32::from(phrase) * 4,
+                lower[..first].chars().count(),
+            ))
         };
-        record("message", text(t, "content"));
+        let content = text(t, "content");
+        let message = measure(content, 4);
+        let mut evidence = None;
+        let mut best_score = 0;
         let timeline = t["timeline"].as_array().filter(|a| !a.is_empty());
         for entry in timeline
             .or_else(|| t["tools"].as_array())
             .into_iter()
             .flatten()
         {
-            if entry["type"] == "text" {
-                let note = text(entry, "text");
-                if !text(t, "content").contains(note) {
-                    record("note", note);
-                }
-                continue;
-            }
             let tool = entry.get("tool").unwrap_or(entry);
             let name = text(tool, "name");
             if matches!(
                 name,
-                "history_search" | "memory_search" | "topic_read" | "history_read_result"
+                "history_search"
+                    | "history_read_result"
+                    | "web_history_read"
+                    | "memory_search"
+                    | "topic_read"
             ) {
                 continue;
             }
-            record(
-                name,
-                &format!("{}\n{}", text(tool, "input"), text(tool, "output")),
+            let note = entry["type"] == "text";
+            if note && content.contains(text(entry, "text")) {
+                continue;
+            }
+            let failed = matches!(
+                text(tool, "state"),
+                "error" | "failed" | "cancelled" | "running"
             );
+            let parts = if note {
+                [(text(entry, "text"), 3), ("", 0)]
+            } else {
+                [
+                    (text(tool, "input"), if failed { 1 } else { 4 }),
+                    (text(tool, "output"), if failed { 1 } else { 2 }),
+                ]
+            };
+            for (value, weight) in parts {
+                if !value.is_empty()
+                    && let Some((score, pos)) = measure(value, weight)
+                    && score > best_score
+                {
+                    best_score = score;
+                    evidence = Some((if note { "note" } else { name }, value, pos));
+                }
+            }
         }
+        if message.is_none() && evidence.is_none() {
+            continue;
+        }
+        for (freq, weight) in frequencies.iter_mut().zip(&weights) {
+            *freq += usize::from(*weight > 0);
+        }
+        hits.push((weights, exact, ordinal, message, evidence));
     }
-    hits.sort_by_key(|(score, ordinal, _)| std::cmp::Reverse((*score, *ordinal)));
-    Ok(V::Array(
-        hits.into_iter()
-            .take(limit.clamp(1, 12))
-            .map(|(_, _, hit)| hit)
-            .collect(),
-    ))
+
+    // Use document frequency across turns to distinguish specific identifiers
+    // from generic terms. Do not allocate excerpts for discarded candidates.
+    let total = turns.len() + 1;
+    let rarity: Vec<_> = frequencies
+        .iter()
+        .map(|freq| 1 + (total / (freq + 1)).ilog2())
+        .collect();
+    hits.sort_by_cached_key(|(weights, exact, ordinal, ..)| {
+        let score: u32 = weights.iter().zip(&rarity).map(|(w, r)| w * r).sum();
+        std::cmp::Reverse((score + u32::from(*exact) * 8, *ordinal))
+    });
+    Ok(V::Array(hits.into_iter().take(limit.clamp(1,12)).map(|(_,_,ordinal,message,evidence)| {
+        let t = &turns[ordinal];
+        let content = text(t,"content");
+        let (source, snippet) = if let Some((kind,value,pos)) = evidence {
+            let mut snippet = excerpt(value,pos,900);
+            if let Some((_,at)) = message {
+                snippet.push_str("\n\n");
+                snippet.push_str(&excerpt(content,at,450));
+            }
+            (kind,snippet)
+        } else {
+            ("message",excerpt(content,message.unwrap().1,900))
+        };
+        json!({"role":t["role"],"id":t["id"],"startedAt":t["startedAt"],"source":source,"excerpt":snippet})
+    }).collect()))
 }
 #[test]
 fn history_ranks_original_turns_by_relevance_then_recency() {
@@ -426,4 +527,59 @@ fn history_ranks_original_turns_by_relevance_then_recency() {
     assert_eq!(hits[0]["id"], "recent");
     assert_eq!(hits[1]["id"], "old");
     assert_eq!(hits[2]["id"], "partial");
+}
+
+#[test]
+fn archived_evidence_and_conclusion_outrank_recent_retries() {
+    let mut turns = [
+        json!({"role":"assistant","id":"first","content":"并发执行，使用 8 个线程，实测耗时 20 秒。"}),
+        json!({"role":"assistant","id":"retry","timeline":[
+            {"tool":{"name":"bash","input":"Example-CLI build --help","output":"线程 并发 参数"}},
+            {"tool":{"name":"bash","input":"Example-CLI build","state":"error"}},
+            {"tool":{"name":"bash","input":"Example-CLI build","state":"error"}}
+        ]}),
+        json!({"role":"assistant","id":"noise","content":"线程池参数"}),
+    ];
+    let mut archive = json!({
+        "first":[{"type":"tool","tool":{"name":"background_start","input":"Example-CLI build --jobs 8","state":"done"}}],
+        "other":[{"tool":{"name":"bash","input":"example-cli build 并发 线程 参数"}}],
+        "retry":[{"tool":{"name":"bash","input":"obsolete"}}]
+    });
+    merge_timelines(&mut turns, &mut archive);
+    let hits = search_history(&turns, "Example-CLI build 并发 线程 参数", 10).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 3);
+    assert_eq!(hits[0]["id"], "first");
+    assert_eq!(hits[0]["source"], "background_start");
+    assert!(text(&hits[0], "excerpt").contains("--jobs 8"));
+    assert!(text(&hits[0], "excerpt").contains("20 秒"));
+    assert_eq!(hits[1]["id"], "retry");
+    assert!(
+        search_history(&turns, "obsolete", 8)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn distinctive_terms_outweigh_frequent_partial_matches() {
+    let mut turns = vec![json!({"id":"specific","content":"WidgetKit"})];
+    for i in 0..30 {
+        turns.push(json!({"id":i,"content":"编译 失败"}));
+    }
+    let hits = search_history(&turns, "widgetkit 编译 失败 失败", 1).unwrap();
+    assert_eq!(hits[0]["id"], "specific");
+}
+
+#[test]
+fn history_handles_unavailable_archives_and_unicode_excerpts() {
+    let mut turns = [
+        json!({"id":"current","role":"assistant","content":format!("{} 精确匹配","消息".repeat(600))}),
+    ];
+    merge_timelines(&mut turns, &mut V::Null);
+    let hits = search_history(&turns, "精确匹配", 8).unwrap();
+    assert!(text(&hits[0], "excerpt").ends_with("精确匹配"));
+    assert!(search_history(&turns, " ", 8).is_err());
+    assert!(search_snapshot(json!({"turns":[]}), "../other", "test", 1).is_err());
 }

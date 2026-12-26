@@ -5282,6 +5282,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "hostname",
+ "image",
  "jiff",
  "notify",
  "portable-pty",

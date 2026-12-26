@@ -128,6 +128,16 @@ pub struct TextInput {
 }
 
 impl TextInput {
+    pub fn replying(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.placeholder = if active {
+            "Reply…"
+        } else {
+            "Message Shun…"
+        }
+        .into();
+        cx.notify();
+    }
+
     pub fn rename_mode(&mut self, rename: bool) {
         self.rename = rename;
         self.multiline = !rename;
@@ -1131,7 +1141,7 @@ pub fn bind(cx: &mut App) {
 }
 pub fn editor(cx: &mut App, placeholder: &str, multiline: bool) -> Entity<TextInput> {
     cx.new(|cx| TextInput {
-        font_size:14.,
+        font_size: 14.,
         rename: false,
         multiline,
         downstream: false,

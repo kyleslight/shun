@@ -836,3 +836,57 @@ public func captureKey(
     }
   }
 #endif
+
+private final class ImageActions: NSObject {
+  let source: URL
+  init(_ path: String) { source = URL(fileURLWithPath: path) }
+
+  @objc func copyImage() {
+    guard let image = NSImage(contentsOf: source) else { NSSound.beep(); return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.writeObjects([image])
+  }
+
+  @objc func saveImage() {
+    let panel = NSSavePanel()
+    let meta = source.deletingLastPathComponent().appendingPathComponent("metadata.json")
+    var name = source.lastPathComponent
+    if name == "content", let data = try? Data(contentsOf: meta),
+       let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let original = record["name"] as? String {
+      name = (original as NSString).lastPathComponent
+    }
+    panel.nameFieldStringValue = name
+    panel.begin { result in
+      guard result == .OK, let url = panel.url, url != self.source else { return }
+      do { try Data(contentsOf: self.source).write(to: url, options: .atomic) }
+      catch { NSApp.presentError(error) }
+    }
+  }
+}
+
+@_cdecl("shun_image_menu")
+public func shunImageMenu(_ path: UnsafePointer<CChar>, _ chinese: Int32) {
+  let actions = ImageActions(String(cString: path))
+  let location = NSEvent.mouseLocation
+  DispatchQueue.main.async {
+    let menu = NSMenu()
+    menu.addItem(withTitle: chinese != 0 ? "复制图片" : "Copy Image",
+                 action: #selector(ImageActions.copyImage), keyEquivalent: "").target = actions
+    menu.addItem(withTitle: chinese != 0 ? "图片另存为…" : "Save Image As…",
+                 action: #selector(ImageActions.saveImage), keyEquivalent: "").target = actions
+    withExtendedLifetime(actions) { _ = menu.popUp(positioning: nil, at: location, in: nil) }
+  }
+}
+
+@_cdecl("shun_invalidate_view")
+public func shunInvalidateView(_ raw: UnsafeMutableRawPointer) {
+  let view = Unmanaged<NSView>.fromOpaque(raw).takeUnretainedValue()
+  // displayIfNeeded can call back into the renderer. Leave the current update first.
+  DispatchQueue.main.async { [weak view] in
+    guard let view, view.window != nil else { return }
+    view.needsDisplay = true
+    view.layer?.setNeedsDisplay()
+    view.layer?.displayIfNeeded()
+  }
+}

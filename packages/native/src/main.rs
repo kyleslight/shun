@@ -26,6 +26,7 @@ fn resources() -> Result<PathBuf> {
     #[cfg(not(debug_assertions))]
     bail!("No bundled resources")
 }
+mod delegation;
 mod recall;
 mod research;
 use anyhow::{Context, Result, bail, ensure};
@@ -44,9 +45,11 @@ use tokio::{
 };
 mod continuity;
 mod discovery;
+mod context_view;
 mod kernel;
 mod schedules;
 mod session;
+mod maintenance;
 mod settings;
 mod store;
 mod tools;
@@ -225,6 +228,7 @@ async fn serve() -> Result<()> {
         fs::remove_file(socket())?
     }
     let db = Arc::new(Mutex::new(State::load()?));
+    maintenance::start(db.clone());
     #[allow(unused_mut)]
     let mut listener = Server::bind(socket())?;
     tokio::spawn(schedules::watch(db.clone()));

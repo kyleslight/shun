@@ -38,6 +38,7 @@ struct Stream {
     reasoning: String,
     calls: BTreeMap<u64, V>,
     end: bool,
+    length: bool,
     usage: V,
 }
 impl Stream {
@@ -82,8 +83,9 @@ impl Stream {
             }
         }
         if let Some(reason) = c["finish_reason"].as_str() {
+            self.length = reason == "length" && self.calls.is_empty() && !self.answer.is_empty();
             ensure!(
-                matches!(reason, "stop" | "tool_calls" | "end_turn"),
+                self.length || matches!(reason, "stop" | "tool_calls" | "end_turn"),
                 "Model stopped before completing the response ({reason})"
             );
             self.end = true
@@ -91,7 +93,10 @@ impl Stream {
         Ok(())
     }
     fn finish(self) -> Result<V> {
-        ensure!(self.end, "Model stream ended unexpectedly");
+        ensure!(
+            self.end,
+            "Shun lost the connection before the reply finished. Please try again."
+        );
         ensure!(
             !self.answer.is_empty() || !self.calls.is_empty(),
             "Model returned no content"
@@ -152,6 +157,28 @@ fn options(p: &V, model: &str, body: &mut V) {
     // Coalesce plain text only on the wire. Preserve every journal entry and
     // never move a text fragment across an attachment, tool or assistant turn.
     if explicit && let Some(messages) = body.get_mut("messages").and_then(V::as_array_mut) {
+        // Number contiguous uploads so the model can refer to each one.
+        // Only reposition the single shared caption inside this one message.
+        for m in messages.iter_mut().filter(|m| m["role"] == "user") {
+            let Some(parts) = m["content"].as_array_mut() else {
+                continue;
+            };
+            let caption = usize::from(parts.first().is_some_and(|part| part["type"] == "text"));
+            if parts.len() < caption + 2
+                || !parts[caption..]
+                    .iter()
+                    .all(|part| part["type"] == "image_url")
+            {
+                continue;
+            }
+            let mut original = std::mem::take(parts).into_iter();
+            let prompt = if caption == 1 { original.next() } else { None };
+            for (index, image) in original.enumerate() {
+                parts.push(json!({"type":"text","text":format!("\nImage {}:\n",index+1)}));
+                parts.push(image);
+            }
+            parts.extend(prompt);
+        }
         messages.dedup_by(|next, prior| {
             if next["role"] != "user" || prior["role"] != "user" {
                 return false;
@@ -226,6 +253,24 @@ fn options(p: &V, model: &str, body: &mut V) {
         }
     }
 }
+#[derive(Debug)]
+pub struct ContextExceeded;
+impl std::fmt::Display for ContextExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The conversation exceeds the model context window.")
+    }
+}
+impl std::error::Error for ContextExceeded {}
+
+fn context_rejected(error: &V) -> bool {
+    ["code", "type"].iter().any(|key| {
+        matches!(
+            text(error, key),
+            "context_length_exceeded" | "context_window_exceeded" | "prompt_too_long"
+        )
+    })
+}
+
 pub async fn complete(
     task: Option<&str>,
     p: &V,
@@ -234,11 +279,118 @@ pub async fn complete(
     tools: &V,
     emit: impl Fn(V) -> Result<()>,
 ) -> Result<V> {
+    let mut part = request(task, p, model, messages, tools, &emit).await?;
+    if !part.length {
+        return part.finish();
+    }
+    // Only a clean length stop with visible text can continue.
+    ensure!(
+        task.is_some(),
+        "Model stopped before completing the response (length)"
+    );
+    let mut context = messages.to_vec();
+    let mut prefix = String::new();
+    for _ in 0..2 {
+        let previous = part.finish()?;
+        prefix.push_str(text(&previous, "content"));
+        context.push(previous);
+        context.push(json!({"role":"user","content":"Continue the interrupted answer from its last character. Omit any introduction or repetition."}));
+        // A later context rejection cannot restart an already visible reply.
+        part = request(task, p, model, &context, tools, &emit)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        if !part.length {
+            let mut reply = part.finish()?;
+            prefix.push_str(text(&reply, "content"));
+            reply["content"] = json!(prefix);
+            return Ok(reply);
+        }
+    }
+    bail!("Model stopped before completing the response (length)")
+}
+
+#[derive(Debug)]
+struct Unavailable;
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shun could not reconnect to the selected model. Please try again.")
+    }
+}
+impl std::error::Error for Unavailable {}
+
+async fn request(
+    task: Option<&str>,
+    p: &V,
+    model: &str,
+    messages: &[V],
+    tools: &V,
+    emit: impl Fn(V) -> Result<()>,
+) -> Result<Stream> {
+    // Retry this inference only. The caller still owns the exact transcript,
+    // completed tools and cancellation. Never replay published text.
+    let started = tokio::time::Instant::now();
+    let persistent = p["background"] == true || p["waitForRecovery"] == true;
+    let mut delay = 1;
+    let mut interrupted = 0;
+    loop {
+        let visible = std::sync::atomic::AtomicBool::new(false);
+        let result = request_once(task, p, model, messages, tools, |event| {
+            if event["type"] == "delta" && !text(&event, "text").is_empty() {
+                visible.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            emit(event)
+        })
+        .await;
+        if task.is_none() || visible.load(std::sync::atomic::Ordering::Relaxed) {
+            return result;
+        }
+        match &result {
+            Ok(stream) if !stream.end => interrupted += 1,
+            Err(err) if err.is::<Unavailable>() => (),
+            Err(err)
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_connect()) =>
+            {
+                ()
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_timeout() || e.is_body() || e.is_request()) =>
+            {
+                interrupted += 1
+            }
+            _ => return result,
+        }
+        if interrupted > 2
+            || (!persistent && delay > 2)
+            || started.elapsed() + Duration::from_secs(delay) > Duration::from_secs(1800)
+        {
+            return result;
+        }
+        if persistent && delay == 4 {
+            emit(json!({"type":"phase","text":"Reconnecting to model"}))?;
+        }
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        delay = (delay * 2).min(30);
+    }
+}
+
+async fn request_once(
+    task: Option<&str>,
+    p: &V,
+    model: &str,
+    messages: &[V],
+    tools: &V,
+    emit: impl Fn(V) -> Result<()>,
+) -> Result<Stream> {
     ensure!(
         matches!(text(p, "api"), "openai-completions" | "") && p["authMode"] != "subscription",
         "Choose a compatible chat provider"
     );
     let mut body = json!({"model":model,"stream":true,"messages":messages});
+    encoding::result_status(&mut body);
     options(p, model, &mut body);
     if !tools.as_array().is_none_or(Vec::is_empty) {
         body["tools"] = tools.clone()
@@ -247,10 +399,33 @@ pub async fn complete(
         encoding::apply(task, p, &mut body)?;
     }
     let start = std::time::Instant::now();
-    let mut response = auth(client()?.post(endpoint(p, "chat/completions")?), p)
-        .json(&body)
-        .send()
-        .await?;
+    let client = client()?;
+    let request = auth(client.post(endpoint(p, "chat/completions")?), p).json(&body).build()?;
+    if task.is_some() {
+        emit(json!({"type":"request_sent"}))?;
+    }
+    let mut response = client.execute(request)
+        .await
+        .context("Shun could not connect to the selected model. Please try again.")?;
+    if matches!(response.status().as_u16(), 502 | 503 | 504) {
+        return Err(Unavailable.into());
+    }
+    if matches!(response.status().as_u16(), 400 | 413 | 422) {
+        let status = response.status();
+        let mut data = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            if data.len() + chunk.len() > 32768 {
+                break;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        if let Ok(body) = serde_json::from_slice::<V>(&data)
+            && context_rejected(&body["error"])
+        {
+            return Err(ContextExceeded.into());
+        }
+        bail!("Model request failed ({status})");
+    }
     ensure!(
         response.status().is_success(),
         "Model request failed ({})",
@@ -271,7 +446,12 @@ pub async fn complete(
         stream.push(&response.json().await?, &emit)?;
         first_ms = Some(start.elapsed().as_millis());
     } else {
-        'chunks: while let Some(chunk) = response.chunk().await? {
+        'chunks: while let Some(chunk) = response
+            .chunk()
+            .await
+            .or_else(|e| if stream.end { Ok(None) } else { Err(e) })
+            .context("Shun lost the connection before the reply finished. Please try again.")?
+        {
             longest_gap = longest_gap.max(last_chunk.elapsed().as_millis());
             last_chunk = std::time::Instant::now();
             buf.extend_from_slice(&chunk);
@@ -314,7 +494,7 @@ pub async fn complete(
                 "promptTokens":stream.usage["prompt_tokens"].as_u64(),"cachedTokens":cached},"context":{"usedTokens":tokens,"budgetTokens":p["contextWindow"],"state":"ready","exactTokens":true}}),
         )?
     }
-    stream.finish()
+    Ok(stream)
 }
 #[cfg(test)]
 mod tests {
@@ -419,4 +599,21 @@ fn shell_guidance_keeps_its_position_across_followups() {
         &input["messages"].as_array().unwrap()[..7],
         first["messages"].as_array().unwrap()
     );
+}
+
+#[test]
+fn numbered_images_keep_upload_order_and_shared_question() {
+    let image = |url: &str| json!({"type":"image_url","image_url":{"url":url}});
+    let question = json!({"type":"text","text":"compare"});
+    let mut body = json!({"messages":[
+        {"role":"user","content":[question,image("a"),image("b")]},
+        {"role":"user","content":[image("x"),question,image("y")]}
+    ]});
+    let original = body.clone();
+    options(&V::Null, "deepseek-test", &mut body);
+    let parts = &body["messages"][0]["content"];
+    assert_eq!(parts[1], image("a"));
+    assert_eq!(parts[3], image("b"));
+    assert_eq!(parts[4], question);
+    assert_eq!(body["messages"][1], original["messages"][1]);
 }

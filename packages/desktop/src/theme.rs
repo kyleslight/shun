@@ -128,6 +128,8 @@ pub fn label(text: &str) -> &str {
         "Always on" => "始终启用",
         "Appearance" => "外观",
         "Archive" => "归档",
+        "Reply…" => "回复…",
+        "Message Shun…" => "给 Shun 发消息…",
         "Ask Shun anything…" => "问问 Shun…",
         "Automatic context management" => "自动上下文管理",
         "Available" => "可用",
@@ -322,4 +324,8 @@ pub fn label(text: &str) -> &str {
         "total" => "总窗口",
         _ => text,
     }
+}
+
+pub fn chinese() -> bool {
+    CHINESE.get()
 }

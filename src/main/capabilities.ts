@@ -57,7 +57,7 @@ export function productToolNamesToDefer(productToolNames: string[]) {
  * buys breadth by handing each line a window with none of the session’s history in it.
  */
 export const webSearchGroundRules = [
-  'Preserve names, versions, and qualifiers; never guess categories. Batch independent queries; when a publisher’s site is known, include a site-constrained query in the first batch.',
+  'Preserve names, versions, and qualifiers; never guess categories. Batch independent queries; when looking for publisher evidence and its site is known, include a site-constrained query in the first batch.',
   'Cite supporting passages and URLs, distinguish inference, and label unresolved details. Search matches and failed reads are unverified leads.',
   'Stop when evidence answers the question or strong sources leave it unconfirmed. Retrieve only for a missing fact that can change the answer; more URLs or rewordings alone are not progress.',
 ]
@@ -67,7 +67,7 @@ export const webSearchGroundRules = [
  * tidiness: an explorer that believed it could delegate would try, and would spend its line
  * discovering that it cannot.
  */
-export const webFanoutGuidance = 'When a research question splits into independent lines of inquiry — different entities, sources, or interpretations that do not depend on each other — use research_fanout to pursue them at once: each explorer gets its own context and the same web tools, and returns findings rather than its reading. Keep a single line in this conversation when the lines depend on one another.'
+export const webFanoutGuidance = 'For in-depth research with independent questions requiring separate investigations, use research_fanout to pursue them at once: each explorer gets its own context and the same web tools, and returns findings rather than its reading. Keep a single line in this conversation when the lines depend on one another.'
 
 /**
  * What a source is worth is a research rule, not a session rule: the session’s own guidance is

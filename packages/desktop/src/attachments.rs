@@ -250,6 +250,7 @@ impl Desktop {
                         .child(
                             div()
                                 .id(("draft-preview", i))
+                        .on_mouse_down(MouseButton::Right, crate::preview::image_menu(path.clone()))
                                 .size_full()
                                 .cursor_pointer()
                                 .child(

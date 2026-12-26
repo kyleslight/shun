@@ -29,7 +29,9 @@ impl Desktop {
     pub fn has_rail(&self) -> bool {
         !self.personal()
             && !matches!(self.ui.panel, "plugins" | "skills" | "schedules")
-            && (self.ui.project["review"] == true || self.ui.project["files"] == true)
+            && (self.ui.project["review"] == true || self.ui.project["files"] == true
+                || self.current().is_some_and(|t| t["workspace"].as_str().is_some_and(|v| !v.is_empty()))
+                || (self.selected.is_empty() && !self.ui.workspace.is_empty()))
     }
     pub fn rail_width(&self) -> f32 {
         if self.has_rail() { 38. } else { 0. }

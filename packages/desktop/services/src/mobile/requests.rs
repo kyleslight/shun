@@ -1,4 +1,7 @@
 use super::*;
+// Keep the first acknowledgement small even after both transport encodings.
+const UPLOAD_CHUNK: usize = 48 * 1024;
+const MAX_UPLOAD: usize = 20_000_000;
 struct Upload {
     task: String,
     name: String,
@@ -71,9 +74,15 @@ fn event(row: &V, offset: u64) -> V {
             "run.started",
             json!({"runId":run,"messageId":p["messageId"],"text":p["text"],"startedAt":row["at"],"attachments":attachments(&p["attachments"])}),
         ),
-        ("agent", "tool") if e["tool"]["fanout"].is_object() => (
+        ("agent", "tool") if e["tool"]["fanout"].is_object()
+            || (e["tool"]["state"] == "running"
+                && display::chat_progress(&e["tool"])["progressEn"].is_string()) => (
             "turn.entry",
             json!({"turnId":run,"entry":{"type":"tool","id":e["tool"]["id"],"tool":timeline_tool(&e["tool"])}}),
+        ),
+        ("agent", "request_sent") => (
+            "turn.patch",
+            json!({"turnId":run,"patch":{"requestSent":true}}),
         ),
         ("agent", "delta") => ("turn.delta", json!({"turnId":run,"delta":e["text"]})),
         ("agent", "phase" | "reasoning") => (
@@ -133,7 +142,7 @@ fn timeline_tool(a: &V) -> V {
         .take(320)
         .collect::<String>();
     let mut v = keep(a, "id name state fanout");
-    v["presentation"] = json!({"key":format!("tool.{key}.{state}"),"args":{},"fallbackTitle":title,"fallbackDetail":target,"semanticIcon":icon});
+    v["presentation"] = json!({"key":format!("tool.{key}.{state}"),"args":display::chat_progress(a),"fallbackTitle":title,"fallbackDetail":target,"semanticIcon":icon});
     v["summary"] = json!(target);
     v["startedAt"] = json!(
         a["startedAt"]
@@ -158,7 +167,10 @@ fn page(v: &V, p: &V, base: u64) -> V {
         .rev()
         .take(p["turnLimit"].as_u64().unwrap_or(24).clamp(1, 64) as usize)
     {
-        let mut item = keep(t, "id role startedAt completedAt error backgroundUpdate");
+        let mut item = keep(t, "id role startedAt completedAt error backgroundUpdate requestSent");
+        if let Some(body) = t["backgroundUpdate"]["text"].as_str() {
+            item["backgroundUpdate"]["text"] = json!(crate::display::chat_update(body));
+        }
         if t["error"] == true {
             item["role"] = json!("error")
         }
@@ -288,8 +300,23 @@ impl Requests {
             .await
         {
             Ok(v) => json!({"ok":true,"data":v}),
-            Err(_) => {
-                json!({"ok":false,"error":{"code":"INTERNAL","message":"Shun could not complete this action."}})
+            Err(error) => {
+                let message = match text(request, "kind") {
+                    "attachment.upload.begin" if error.to_string() == "Upload busy" => {
+                        "Other files are still uploading. Try again shortly."
+                    }
+                    "attachment.upload.begin" => {
+                        "Could not start the upload. Choose a file up to 20 MB in an open conversation."
+                    }
+                    "attachment.upload.chunk" => {
+                        "The file transfer was interrupted. Retry the upload."
+                    }
+                    "attachment.upload.complete" => {
+                        "Shun could not save the file on your computer. Retry the upload."
+                    }
+                    _ => "Shun could not complete this action.",
+                };
+                json!({"ok":false,"error":{"code":"INTERNAL","message":message}})
             }
         };
         let response = json!({"id":id,"kind":request["kind"],"payload":data});
@@ -475,13 +502,38 @@ impl Requests {
                     json!({"path":dir,"parent":dir.parent(),"entries":entries,"truncated":truncated}),
                 )
             }
+            "attachment.preview" => {
+                let key = text(p, "attachmentId").to_owned();
+                let task = id.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let path = media::content(&task, &key).context("Unknown image")?;
+                    media::preview(&path, &task, &key)
+                })
+                .await?
+            }
             "attachment.upload.begin" => {
-                self.uploads.retain(|_, u| now() - u.at < 600000);
+                let time = now();
+                self.uploads.retain(|_, u| time - u.at < 600_000);
+                // A lost begin reply or abort must not block the next batch.
+                // Under pressure reclaim only transfers idle for two client deadlines.
+                while self.uploads.len() >= 4 {
+                    let Some(key) = self
+                        .uploads
+                        .iter()
+                        .filter(|(_, u)| time - u.at >= 40_000)
+                        .min_by_key(|(_, u)| u.at)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    self.uploads.remove(&key);
+                }
                 let size = p["size"].as_u64().unwrap_or_default() as usize;
                 ensure!(
-                    (1..=20000000).contains(&size) && self.uploads.len() < 4 && safe(id),
+                    (1..=MAX_UPLOAD).contains(&size) && safe(id),
                     "Invalid upload"
                 );
+                ensure!(self.uploads.len() < 4, "Upload busy");
                 let key = uid();
                 self.uploads.insert(
                     key.clone(),
@@ -494,7 +546,7 @@ impl Requests {
                         ranges: vec![],
                     },
                 );
-                Ok(json!({"uploadId":key,"chunkSize":196608}))
+                Ok(json!({"uploadId":key,"chunkSize":UPLOAD_CHUNK}))
             }
             "attachment.upload.abort" => {
                 self.uploads.remove(text(p, "uploadId"));
@@ -505,7 +557,11 @@ impl Requests {
                     .uploads
                     .get_mut(text(p, "uploadId"))
                     .context("Unknown upload")?;
-                let bytes = B64.decode(text(p, "data"))?;
+                let encoded = text(p, "data");
+                ensure!(encoded.len() <= 262144, "Invalid chunk");
+                let bytes = B64
+                    .decode(encoded)
+                    .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(encoded))?;
                 let index = p["index"].as_u64().context("Invalid chunk")? as usize;
                 ensure!(
                     !bytes.is_empty() && bytes.len() <= 196608 && index <= u.ranges.len(),
@@ -522,6 +578,7 @@ impl Requests {
                 } else {
                     ensure!(u.bytes[u.ranges[index].clone()] == bytes, "Chunk mismatch")
                 }
+                u.at = now();
                 Ok(json!({"received":u.bytes.len()}))
             }
             "attachment.upload.complete" => {
@@ -572,6 +629,22 @@ fn mobile_snapshot_keeps_required_render_fields_and_separates_detail() {
 }
 
 #[test]
+fn live_and_restored_chat_show_the_same_action_subject() {
+    let tool = json!({"id":"action","name":"bash","state":"running",
+        "input":{"command":"private","progressLabel":"正在核对内测组成员"}});
+    let entry = json!({"type":"tool","tool":tool});
+    let live = event(
+        &json!({"taskId":"t","seq":8,"at":25,"payload":{"type":"agent","runId":"a","event":entry}}),
+        0,
+    );
+    let v = json!({"task":{"id":"t"},"turns":[{"role":"assistant","id":"a","timeline":[entry]}]});
+    let snapshot = page(&v, &json!({}), 0);
+    let caption = &live["payload"]["entry"]["tool"]["presentation"]["args"];
+    assert_eq!(caption["progressZh"], "正在核对内测组成员", "{live}");
+    assert_eq!(caption, &snapshot["turns"][0]["timeline"][0]["tool"]["presentation"]["args"]);
+}
+
+#[test]
 fn live_research_and_snapshot_share_line_progress() {
     let progress = json!({"unit":"queries","startedAt":11,"running":true,"done":1,"failed":0,
         "lines":[{"question":"one","state":"done","seconds":0.2},{"question":"two","state":"running"}]});
@@ -589,4 +662,95 @@ fn live_research_and_snapshot_share_line_progress() {
         snapshot["turns"][0]["timeline"][0]
     );
     assert_eq!(live["payload"]["entry"]["tool"]["fanout"], progress);
+}
+
+#[tokio::test]
+#[ignore = "requires a local image attachment in SHUN_HOME"]
+async fn phone_preview_returns_decodable_image() {
+    let task = std::env::var("SHUN_TEST_TASK").unwrap();
+    let key = std::env::var("SHUN_TEST_IMAGE").unwrap();
+    let mut requests = Requests::default();
+    let mut req =
+        json!({"kind":"attachment.preview","id":"1","payload":{"taskId":task,"attachmentId":key}});
+    let result = requests.reply(&req).await;
+    let data = &result["payload"]["data"];
+    let bytes = STANDARD.decode(text(data, "data")).unwrap();
+    let img = image::load_from_memory(&bytes).unwrap();
+    assert_eq!(data["width"], img.width());
+    assert_eq!(data["height"], img.height());
+    println!(
+        "Preview {}x{} {} bytes",
+        img.width(),
+        img.height(),
+        bytes.len()
+    );
+    req["id"] = json!("2");
+    req["payload"]["taskId"] = json!("other");
+    assert_eq!(requests.reply(&req).await["payload"]["ok"], false);
+}
+
+#[tokio::test]
+async fn interrupted_uploads_do_not_lock_out_another_batch() {
+    let mut r = Requests::default();
+    let p = json!({"taskId":"shun-personal-assistant","size":312938,"name":"photo.jpg"});
+    for _ in 0..4 {
+        r.handle("attachment.upload.begin", &p).await.unwrap();
+    }
+    assert!(r.handle("attachment.upload.begin", &p).await.is_err());
+    for u in r.uploads.values_mut() {
+        u.at -= 41000;
+    }
+    let key = r.uploads.keys().next().unwrap().clone();
+    let chunk = json!({"uploadId":key,"index":0,"data":"_w=="});
+    r.handle("attachment.upload.chunk", &chunk).await.unwrap();
+    r.offline();
+    for _ in 0..3 {
+        r.handle("attachment.upload.begin", &p).await.unwrap();
+    }
+    assert_eq!(r.uploads[&key].bytes, vec![255]);
+    assert_eq!(
+        r.handle("attachment.upload.chunk", &chunk).await.unwrap()["received"],
+        1
+    );
+    assert!(
+        r.handle(
+            "attachment.upload.chunk",
+            &json!({"uploadId":key,"index":0,"data":"AA"})
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated running Shun service"]
+async fn phone_photo_roundtrip() {
+    assert!(std::env::var_os("SHUN_HOME").is_some());
+    let mut r = Requests::default();
+    let task = call("assistant.open", json!({})).await.unwrap();
+    let mut photo = vec![231u8; 312938];
+    photo[..2].copy_from_slice(&[255, 216]);
+    let begin = r
+        .handle(
+            "attachment.upload.begin",
+            &json!({"taskId":task["id"],"name":"photo.jpg","size":photo.len()}),
+        )
+        .await
+        .unwrap();
+    let size = begin["chunkSize"].as_u64().unwrap() as usize;
+    for (index, bytes) in photo.chunks(size).enumerate() {
+        let p = json!({"uploadId":begin["uploadId"],"index":index,"data":B64.encode(bytes)});
+        let ack = r.handle("attachment.upload.chunk", &p).await.unwrap();
+        assert_eq!(ack["received"], photo.len().min((index + 1) * size));
+        if index == 0 {
+            r.offline();
+            assert_eq!(r.handle("attachment.upload.chunk", &p).await.unwrap(), ack);
+        }
+    }
+    let result = r
+        .handle("attachment.upload.complete", &begin)
+        .await
+        .unwrap();
+    let path = media::content(text(&task, "id"), text(&result, "id")).unwrap();
+    assert_eq!(fs::read(path).unwrap(), photo);
 }
