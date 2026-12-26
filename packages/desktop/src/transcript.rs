@@ -300,7 +300,7 @@ impl Message<'_> {
         let mut chips = Vec::new();
         // Display-only padding. Selection and clipboard offsets use the original UTF-8 bytes.
         let mut pads = Vec::new();
-        const PAD: &str = " ";
+        const PAD: &str = "\u{2002}";
 
         let mut links = vec![];
         let mut urls = vec![];
@@ -323,13 +323,15 @@ impl Message<'_> {
             }
             text.push_str(value);
             if code {
-                fonts.push((offset + PAD.len()..text.len(), "Menlo".into()));
                 pads.push(text.len());
                 text.push_str(PAD);
+                // Font overrides apply to whole runs, including both display-only pads.
+                let mono = if cfg!(windows) { "Consolas" } else if cfg!(target_os="macos") { "Menlo" } else { "monospace" };
+                fonts.push((offset..text.len(), mono.into()));
                 if !self.chat { chips.push(offset..text.len()); }
             }
             let mut style = HighlightStyle::default();
-            if code && self.chat {
+            if code {
                 style.font_weight = Some(FontWeight(500.));
                 style.color = Some(theme::color(0xd5d5d5).into());
             }
@@ -1023,22 +1025,27 @@ fn message_menu(
     } else { None };
     let body = body.when_some(state.ui.reactions.get(&key).or(auto.as_ref()), |d, emoji| {
         let user = state.turns[index]["role"] == "user";
-        d.relative().mt(px(9.)).child(
-            div()
-                .absolute()
-                .top(px(-11.))
-                .when_else(user, |d| d.left(px(-9.)), |d| d.right(px(-9.)))
-                .rounded_full()
-                .size(px(25.))
-                .border_2()
-                .border_color(theme::color(0x141414))
-                .bg(theme::color(0x333333))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .child(emoji.clone()),
-        )
+        let eyes = user && emoji == "👀" && received(&state.turns, index);
+        let badge = div().absolute()
+            .rounded_full().border_2().border_color(theme::color(0x141414))
+            .bg(theme::color(0x333333)).flex().items_center().justify_center()
+            .child(emoji.clone());
+        let place = move |badge: Div, t: f32| {
+            let x = 1. - t;
+            let scale = 1. - 0.35 * x.powi(2) * (1. - 3.8 * t);
+            let half = 12.5 * scale;
+            badge.size(px(half * 2.)).top(px(1.5 - half + 3. * x * x))
+                .when_else(user, |d| d.left(px(3.5 - half)), |d| d.right(px(3.5 - half)))
+                .text_size(px(13. * scale)).opacity((t * 4.).min(1.))
+        };
+        let wrapper = d.relative().mt(px(9.));
+        if eyes {
+            wrapper.child(badge.with_animation(
+                (SharedString::from(key.clone()), index),
+                Animation::new(Duration::from_millis(290)), place))
+        } else {
+            wrapper.child(place(badge, 1.))
+        }
     });
     body.on_mouse_down(MouseButton::Right, move |e, _, cx| {
         cx.stop_propagation();
@@ -1210,9 +1217,10 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
             if !chinese || target.is_ascii() { label.push(' '); }
             label.push_str(&target);
         }
+        let show_status = waiting || !label.is_empty();
         let status = div().flex().max_w_full().items_center().h(px(37.)).gap(px(9.))
             .text_size(px(13.)).text_color(theme::color(0xd0d0d0))
-            .when_else(label.is_empty(), |d| d.child(chat_bubble(false).child(motion::typing())), |d| {
+            .when_else(label.is_empty(), |d| d.child(chat_bubble(false).max_w(px(53.)).w(px(53.)).flex_none().flex().items_center().justify_center().child(motion::typing())), |d| {
                 d.child(img(state.mark.clone()).size(px(22.)).flex_none())
                     .child(div().flex().min_w_0().items_center().gap(px(8.))
                     .child(div().min_w_0().truncate().child(label))
@@ -1220,7 +1228,7 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
                     .with_animation(("chat-progress",index), Animation::new(Duration::from_millis(2600)).repeat(),
                         |line, t| line.opacity(0.86 + 0.14 * (t * std::f32::consts::TAU).cos())))
             });
-        body = body.child(status);
+        if show_status { body = body.child(status); }
     } else if waiting {
         let phase = field(turn, "phase");
         let label = match phase.as_str() {
@@ -1351,6 +1359,25 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
                     view.update(cx, |s, cx| s.copy_content(raw.clone(), None, cx))
                 }),
         );
+    }
+    for (n, file) in turn["documents"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
+        let path = std::path::PathBuf::from(file);
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let ext = path.extension().unwrap_or_default().to_string_lossy().to_uppercase();
+        let tint = match ext.as_str() {
+            "PPTX" | "PPT" => 0xd85431, "PDF" => 0xd74348, "XLSX" | "XLS" => 0x198756, _ => 0x3975cb,
+        };
+        body = body.child(div().flex().mt(px(4.)).child(
+            row(("document", n)).w(px(316.)).max_w_full().h(px(64.)).rounded(px(16.))
+                .bg(theme::color(0x242424)).px(px(13.))
+                .child(div().w(px(34.)).h(px(39.)).flex_none().rounded(px(8.)).bg(rgb(tint))
+                    .text_color(rgb(0xffffff)).flex().items_center().justify_center().child(icon!("file", 20.)))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().truncate().text_size(px(14.)).text_color(theme::color(0xe8e8e8)).child(name))
+                    .child(div().text_size(px(11.)).child(ext)))
+                .child(icon!("chevron-right", 13.))
+                .on_click(move |_, _, cx| { cx.open_with_system(&path); })
+        ));
     }
     let targets = turn["taskCards"].as_array().into_iter().flatten()
         .filter_map(Value::as_str)

@@ -30,6 +30,9 @@ pub fn project(turns: &mut Vec<V>, env: &V) {
             t["phase"] = e["text"].clone();
         }
         "preparing_tool" | "reasoning" => {
+            if e["type"] == "preparing_tool" && t["tools"].as_array().is_some_and(Vec::is_empty) {
+                t["openingReady"] = json!(true);
+            }
             t["waitingForModel"] = json!(true);
             t["phase"] = json!(match text(e, "name") {
                 "write" | "edit" => "Generating changes",

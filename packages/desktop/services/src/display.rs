@@ -484,6 +484,12 @@ pub(crate) fn chat_progress(a: &V) -> V {
                 .ok()
                 .and_then(|u| u.host().map(|h| h.trim_start_matches("www.").to_owned()))
                 .unwrap_or_default();
+            if live && text(&input, "task_depth_reason").chars().any(|c| ('一'..='鿿').contains(&c)) {
+                args["progressZh"] = json!("正在查看");
+                args["progressEn"] = json!("正在查看 ");
+                args["progressTarget"] = json!(host);
+                return args;
+            }
             args["progressTarget"] = json!(host);
             (("Opening", "正在打开网页"), ("Checked", "已查看网页"), "")
         }
@@ -802,6 +808,47 @@ fn chat_reaction_keeps_prose_and_hides_uncommitted_text() {
     assert!(!m["blocks"].to_string().contains("🙏"));
 }
 
+// Project file handoffs separately without changing the stored message or copy source.
+fn delivery_text<'a>(src: &'a str, files: &mut Vec<String>, compact: bool) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    if !src.contains('/') { return Cow::Borrowed(src); }
+    let mut cleaned = String::new();
+    let mut start = 0;
+    for (event, range) in Parser::new(src).into_offset_iter() {
+        let value = match event {
+            Event::Code(value) => value,
+            Event::Start(Tag::Link { dest_url, .. }) => dest_url,
+            _ => continue,
+        };
+        let path = value.strip_prefix("file://").unwrap_or(&value);
+        let target = Path::new(path);
+        if !target.is_absolute() || !matches!(target.extension().unwrap_or_default().to_ascii_lowercase().to_str(),
+            Some("pptx"|"ppt"|"key"|"docx"|"doc"|"xlsx"|"xls"|"pdf"|"csv"|"pages"|"numbers"|"zip"|"txt"|"md"|"rtf"|"png"|"jpg"|"jpeg"|"mp4"|"mov")) {
+            continue;
+        }
+        if !files.iter().any(|p| p == path) { files.push(path.to_owned()); }
+        if compact && range.start >= start {
+            cleaned.push_str(&src[start..range.start]);
+            start = range.end;
+        }
+    }
+    if start == 0 { return Cow::Borrowed(src); }
+    cleaned.push_str(&src[start..]);
+    Cow::Owned(cleaned.replace("，文件可直接打开检查：。","。").replace("文件路径：。","").replace("：。","。")
+        .trim().trim_end_matches(['：', ':']).to_string())
+}
+
+#[test]
+fn handoff_is_a_separate_document_and_code_stays_literal() {
+    let mut files = Vec::new();
+    let body = delivery_text("已完成，文件可直接打开检查：`/tmp/公司 计划.pptx`。数据已核实。", &mut files, true);
+    assert_eq!(body, "已完成。数据已核实。");
+    assert_eq!(files, ["/tmp/公司 计划.pptx"]);
+    assert_eq!(delivery_text("打开 `main.rs` 和 [原文](https://example.org/x.pdf)", &mut files, true),
+        "打开 `main.rs` 和 [原文](https://example.org/x.pdf)");
+    assert_eq!(files.len(), 1);
+}
+
 pub fn desktop_message(t: &V, id: &str, active: &V, personal: bool) -> V {
     let update = &t["backgroundUpdate"];
     let summary = update["text"].as_str().map(chat_update);
@@ -821,33 +868,47 @@ pub fn desktop_message(t: &V, id: &str, active: &V, personal: bool) -> V {
     let live = active.is_string() && t["id"] == *active && t["completedAt"].is_null();
     // A tool boundary commits the preceding chat bubble. Keep the unfinished
     // text out of layout, selection and copy until the next boundary or completion.
+    let mut documents = vec![];
+    let handoff = !live && t["role"] == "assistant" && t["error"] != true;
     let typing = personal && live && t["role"] == "assistant" && update["taskId"].is_null();
     let committed = if typing {
         t["timeline"]
             .as_array()
             .and_then(|events| events.iter().rposition(|e| e["type"] == "tool"))
-            .map_or(0, |last| last + 1)
+            .map_or_else(|| usize::from(t["openingReady"] == true), |last| last + 1)
     } else {
         usize::MAX
     };
     let mut visible = String::new();
+    let mut omitted = false;
     let mut prose = false;
     let mut running = false;
     if update["taskId"].is_null() {
         let timeline = t["timeline"].as_array().is_some_and(|a| !a.is_empty());
-        for e in rows(if timeline {
+        for (index, e) in rows(if timeline {
             &t["timeline"]
         } else {
             &t["tools"]
         })
         .take(committed)
+        .enumerate()
         {
             if timeline && e["type"] == "text" {
-                if typing {
+                // Preserve the opening and final answer. The task transcript
+                // keeps the narration between consecutive actions.
+                if personal && index > 0 && t["timeline"][index - 1]["type"] == "tool"
+                    && t["timeline"][index + 1]["type"] == "tool"
+                    && !text(e, "text").contains("shun://task/") {
+                    omitted = true;
+                    continue;
+                }
+                if personal {
                     visible.push_str(text(e, "text"));
                 }
+                let part = text(e, "text");
+                let shown = if handoff { delivery_text(part, &mut documents, personal) } else { part.into() };
                 blocks.extend(render_text(
-                    text(e, "text"),
+                    &shown,
                     live && rows(&t["timeline"])
                         .next_back()
                         .is_some_and(|last| std::ptr::eq(e, last)),
@@ -953,9 +1014,10 @@ pub fn desktop_message(t: &V, id: &str, active: &V, personal: bool) -> V {
             }
         }
     }
-    let content = if typing { visible.as_str() } else { content };
+    let content = if typing || omitted { visible.as_str() } else { content };
     if !prose && !typing {
-        blocks.extend(render_text(content, live))
+        let shown = if handoff { delivery_text(content, &mut documents, personal) } else { content.into() };
+        blocks.extend(render_text(&shown, live))
     }
     let mut cards = Vec::new();
     if t["role"] == "assistant" && (!live || typing) && content.contains("shun://task/") {
@@ -997,14 +1059,20 @@ pub fn desktop_message(t: &V, id: &str, active: &V, personal: bool) -> V {
         .map(|e| text(e, "text"))
         .filter(|tail| !tail.is_empty() && content.ends_with(tail))
         .map(|tail| content.len() - tail.len());
-    let waiting = typing
-        || live
+    let writing = rows(&t["timeline"]).skip(committed).any(|e| {
+        e["type"] == "text" && !text(e, "text").trim().is_empty()
+    });
+    let waiting = if typing {
+        content.trim().is_empty() || writing
+    } else {
+        live
             && !running
             && (t["waitingForModel"] == true
                 || content.is_empty()
                 || rows(&t["timeline"])
                     .next_back()
-                    .is_some_and(|e| e["type"] == "tool"));
+                    .is_some_and(|e| e["type"] == "tool"))
+    };
     let elapsed = match (t["startedAt"].as_u64(), t["completedAt"].as_u64()) {
         (Some(start), Some(end))
             if t["id"] != *active
@@ -1016,7 +1084,7 @@ pub fn desktop_message(t: &V, id: &str, active: &V, personal: bool) -> V {
         }
         _ => None,
     };
-    json!({"quote":quote,"requestSent":t["requestSent"]==true,"taskCards":cards,"error":t["error"],"elapsedSeconds":elapsed,"live":live,"tail":tail,"id":t["id"],"role":t["role"],"startedAt":t["startedAt"],"content":content,"updateTask":update["taskId"],"blocks":blocks,"attachments":attachments(&t["attachments"],id),"waiting":if waiting{json!("now")}else{V::Null},"phase":if live{t["phase"].clone()}else if t["error"]==true{json!("Request failed")}else{json!("")}})
+    json!({"documents":documents,"quote":quote,"requestSent":t["requestSent"]==true,"taskCards":cards,"error":t["error"],"elapsedSeconds":elapsed,"live":live,"tail":tail,"id":t["id"],"role":t["role"],"startedAt":t["startedAt"],"content":content,"updateTask":update["taskId"],"blocks":blocks,"attachments":attachments(&t["attachments"],id),"waiting":if waiting{json!("now")}else{V::Null},"phase":if live{t["phase"].clone()}else if t["error"]==true{json!("Request failed")}else{json!("")}})
 }
 
 #[test]
@@ -1273,4 +1341,34 @@ fn personal_quotes_preserve_the_original_and_separate_the_answer() {
     assert_eq!(view["quote"], "hello world");
     assert_eq!(view["content"], "reply");
     assert_eq!(desktop_message(&turn, "task", &V::Null, false)["content"], turn["content"]);
+}
+
+#[test]
+fn chat_opening_is_visible_while_the_first_call_is_still_being_prepared() {
+    let mut turn = json!({"id":"run","role":"assistant","content":"我来核对。","timeline":[{"type":"text","text":"我来核对。"}]});
+    let render = |t: &V| desktop_message(t, "chat", &json!("run"), true);
+    assert_eq!(render(&turn)["content"], "");
+    assert_eq!(render(&turn)["waiting"], "now");
+    turn["openingReady"] = json!(true);
+    assert!(render(&turn)["waiting"].is_null());
+    assert_eq!(render(&turn)["content"], "我来核对。");
+    turn["timeline"] = json!([{"type":"text","text":"我来核对。"},{"type":"tool","tool":{"name":"web_read","state":"done"}},{"type":"text","text":"未完成"}]);
+    assert_eq!(render(&turn)["content"], "我来核对。");
+    assert_eq!(render(&turn)["waiting"], "now");
+}
+
+#[test]
+fn retries_stay_in_the_task_and_the_final_limitation_is_preserved() {
+    let turn = json!({"role":"assistant","id":"r","content":"Checking.Retrying.Unverified.",
+        "timeline":[{"type":"text","text":"Checking."},
+        {"type":"tool","tool":{"id":"1","name":"web_search","state":"error"}},
+        {"type":"text","text":"Retrying."},
+        {"type":"tool","tool":{"id":"2","name":"web_read","state":"done"}},
+        {"type":"text","text":"Unverified."}]});
+    for active in [json!("r"), V::Null] {
+        let chat = desktop_message(&turn, "chat", &active, true);
+        assert!(!chat.to_string().contains("Retrying."));
+        assert_eq!(chat["content"], if active.is_null() {"Checking.Unverified."} else {"Checking."});
+        assert!(desktop_message(&turn, "task", &active, false).to_string().contains("Retrying."));
+    }
 }

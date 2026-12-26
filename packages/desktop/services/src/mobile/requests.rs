@@ -80,6 +80,10 @@ fn event(row: &V, offset: u64) -> V {
             "turn.entry",
             json!({"turnId":run,"entry":{"type":"tool","id":e["tool"]["id"],"tool":timeline_tool(&e["tool"])}}),
         ),
+        ("agent", "preparing_tool") => (
+            "turn.patch",
+            json!({"turnId":run,"patch":{"openingReady":true}}),
+        ),
         ("agent", "request_sent") => (
             "turn.patch",
             json!({"turnId":run,"patch":{"requestSent":true}}),
@@ -167,7 +171,7 @@ fn page(v: &V, p: &V, base: u64) -> V {
         .rev()
         .take(p["turnLimit"].as_u64().unwrap_or(24).clamp(1, 64) as usize)
     {
-        let mut item = keep(t, "id role startedAt completedAt error backgroundUpdate requestSent");
+        let mut item = keep(t, "id role startedAt completedAt error backgroundUpdate requestSent openingReady");
         if let Some(body) = t["backgroundUpdate"]["text"].as_str() {
             item["backgroundUpdate"]["text"] = json!(crate::display::chat_update(body));
         }
@@ -302,6 +306,7 @@ impl Requests {
             Ok(v) => json!({"ok":true,"data":v}),
             Err(error) => {
                 let message = match text(request, "kind") {
+                    "file.download.info" | "file.download.chunk" => "The file is unavailable or changed. Open the task and try again.",
                     "attachment.upload.begin" if error.to_string() == "Upload busy" => {
                         "Other files are still uploading. Try again shortly."
                     }
@@ -503,6 +508,7 @@ impl Requests {
                     json!({"path":dir,"parent":dir.parent(),"entries":entries,"truncated":truncated}),
                 )
             }
+            "file.download.info" | "file.download.chunk" => download::read(p, k == "file.download.chunk").await,
             "attachment.preview" => {
                 let key = text(p, "attachmentId").to_owned();
                 let task = id.to_owned();

@@ -880,6 +880,10 @@ impl Desktop {
                         return;
                     }
                     let old_len = self.turns.len();
+                    let pinned_question = self.exchange
+                        .and_then(|i| self.turns.get(i))
+                        .and_then(|t| t["id"].as_str())
+                        .map(str::to_owned);
                     for (i, turn) in result["turns"].as_array().into_iter().flatten().enumerate() {
                         if op != "open" && i + from >= old_len {
                             self.arrivals.insert(field(turn, "id"), Instant::now());
@@ -962,17 +966,19 @@ impl Desktop {
                         .iter()
                         .rposition(|t| t["role"] == "user")
                         .map(|offset| old_len + offset);
-                    self.exchange = if op == "open" {
-                        self.running
-                            .then(|| self.turns.iter().rposition(|t| t["role"] == "user"))
-                            .flatten()
+                    self.exchange = if self.personal() {
+                        personal_exchange(&self.turns, pinned_question.as_deref(), sent, self.running)
                     } else {
-                        sent.or(previous)
-                    }
-                    .filter(|&i| {
-                        self.turns.get(i).is_some_and(|t| t["role"] == "user")
-                            && !self.turns[i..].iter().any(|t| t["updateTask"].is_string())
-                    });
+                        let start = if op == "open" {
+                            self.running.then(|| self.turns.iter().rposition(|t| t["role"] == "user")).flatten()
+                        } else {
+                            sent.or(previous)
+                        };
+                        start.filter(|&i| {
+                            self.turns.get(i).is_some_and(|t| t["role"] == "user")
+                                && !self.turns[i..].iter().any(|t| t["updateTask"].is_string())
+                        })
+                    };
                     let new = self.exchange.map_or(self.turns.len(), |i| i + 1);
                     if op == "open" {
                         self.scroll.reset(new);
@@ -1082,6 +1088,28 @@ impl Desktop {
         cx.notify();
     }
 }
+// The question owns the remaining viewport, including asynchronous task
+// notices. Reopening the same feed can replace the entire projection.
+fn personal_exchange(turns: &[Value], pinned: Option<&str>, sent: Option<usize>, running: bool) -> Option<usize> {
+    let i = turns.iter().rposition(|t| t["role"] == "user")?;
+    let retained = pinned.is_some() && turns[i]["id"].as_str() == pinned;
+    (sent == Some(i) || retained || running).then_some(i)
+}
+
+#[::core::prelude::v1::test]
+fn personal_question_survives_reply_updates_and_reprojection() {
+    let mut turns = vec![json!({"role":"user","id":"one"})];
+    assert_eq!(personal_exchange(&turns, None, None, false), None);
+    assert_eq!(personal_exchange(&turns, None, Some(0), false), Some(0));
+    turns.push(json!({"role":"assistant","id":"lookup"}));
+    turns.push(json!({"role":"assistant","updateTask":"task"}));
+    assert_eq!(personal_exchange(&turns, Some("one"), None, false), Some(0));
+    turns.insert(0, json!({"role":"assistant","id":"earlier"}));
+    assert_eq!(personal_exchange(&turns, Some("one"), None, false), Some(1));
+    turns.push(json!({"role":"user","id":"two"}));
+    assert_eq!(personal_exchange(&turns, Some("one"), Some(4), true), Some(4));
+}
+
 fn base_row(id: impl Into<ElementId>) -> Stateful<Div> {
     div()
         .id(id)

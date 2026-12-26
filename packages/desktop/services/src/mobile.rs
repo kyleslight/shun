@@ -11,6 +11,7 @@ use std::{
 use tokio::task::JoinHandle;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 mod crypto;
+mod download;
 mod requests;
 mod storage;
 use storage::Store;

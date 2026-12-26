@@ -65,7 +65,7 @@ pub fn register(tools: &mut Vec<V>) {
     for (name, description, key) in [
         (
             "web_search",
-            "Search and fetch relevant source passages in parallel. Put independent query variants in queries instead of issuing sequential tool calls. For fact_lookup, answer once the requested fact is supported; retrieve again only for a missing fact that changes the answer. Do not chase universal certainty. Snippets are leads; successful pages are fetched evidence.",
+            "Search and fetch relevant source passages in parallel. Put independent query variants in queries instead of issuing sequential tool calls. For ambiguous names include the exact name alone alongside the contextual variants in that first batch. For fact_lookup, answer once the requested fact is supported; retrieve again only for a missing fact that changes the answer. Do not chase universal certainty. Snippets are leads; successful pages are fetched evidence.",
             "query",
         ),
         (
@@ -144,6 +144,24 @@ fn page_addresses(
     Ok(addresses)
 }
 
+// Reuse the search transport across parallel lookups. Creating a client loads
+// the system trust store synchronously. A route change replaces the pool.
+fn search_transport(route: &str) -> Result<Client> {
+    static POOL: std::sync::Mutex<Option<(String, Client)>> = std::sync::Mutex::new(None);
+    let mut pool = POOL.lock().unwrap();
+    if let Some((key, client)) = pool.as_ref() && key == route {
+        return Ok(client.clone());
+    }
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .user_agent("Shun/1.0")
+        .proxy(reqwest::Proxy::all(route)?)
+        .build()?;
+    *pool = Some((route.to_owned(), client.clone()));
+    Ok(client)
+}
+
 async fn get(mut url: Url, search: bool) -> Result<(Url, String)> {
     for _ in 0..5 {
         ensure!(
@@ -161,7 +179,7 @@ async fn get(mut url: Url, search: bool) -> Result<(Url, String)> {
                 url.scheme() == "https"
                     && url.port().is_none()
                     && (host.ends_with(".bing.com")
-                        || matches!(host, "news.google.com" | "www.so.com" | "search.naver.com")),
+                        || matches!(host, "news.google.com" | "www.so.com" | "www.sogou.com" | "search.naver.com")),
                 "Unsupported search redirect"
             );
         }
@@ -180,10 +198,12 @@ async fn get(mut url: Url, search: bool) -> Result<(Url, String)> {
         }
         // Apply public routing to page reads as well as search, after
         // validating every destination including redirect targets.
-        if let Some(route) = route {
-            builder = builder.proxy(reqwest::Proxy::all(route)?);
-        }
-        let mut response = builder.build()?.get(url.clone()).send().await?;
+        let client = match route {
+            Some(route) if search => search_transport(&route)?,
+            Some(route) => builder.proxy(reqwest::Proxy::all(route)?).build()?,
+            None => builder.build()?,
+        };
+        let mut response = client.get(url.clone()).send().await?;
         if response.status().is_redirection() {
             url = url.join(
                 response
@@ -415,6 +435,7 @@ fn public_links(raw: &str, domain: &str, selector: &str, field: &str) -> Vec<Hit
                 || url.password().is_some()
                 || host == "search.naver.com"
                 || host.ends_with(".so.com")
+                || host == "www.sogou.com"
                 || (!domain.is_empty() && host != domain && !host.ends_with(&format!(".{domain}")))
             {
                 return None;
@@ -441,6 +462,7 @@ async fn web_candidates(url: Url, domain: &str, terms: &str, limit: usize) -> Re
             r#"a[href]:has([class*="text-type-headline"])"#,
             "href",
         ),
+        ("https://www.sogou.com/web", "query", "h3.vr-title > a[href]", "href"),
         ("https://www.so.com/s", "q", "a[data-mdurl]", "data-mdurl"),
         ("", "q", "", ""),
     ] {
@@ -459,7 +481,7 @@ async fn web_candidates(url: Url, domain: &str, terms: &str, limit: usize) -> Re
         });
     }
     let mut ranked = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(3250);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(4600);
     let mut until = deadline;
     while let Ok(Some(result)) = tokio::time::timeout_at(until, jobs.next()).await {
         for hit in result.unwrap_or_default() {
@@ -479,8 +501,9 @@ async fn web_candidates(url: Url, domain: &str, terms: &str, limit: usize) -> Re
                 ranked.push((score + bonus, hit));
             }
         }
-        if ranked.len() >= limit && until == deadline {
-            until = deadline.min(tokio::time::Instant::now() + Duration::from_millis(450));
+        if !ranked.is_empty() {
+            let grace = if ranked.len() >= limit { 450 } else { 900 };
+            until = until.min(tokio::time::Instant::now() + Duration::from_millis(grace));
         }
     }
     ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
@@ -519,7 +542,7 @@ async fn lookup(url: Url, domain: &str, terms: &str, limit: usize) -> Result<(Ve
         .extend_pairs(url.query_pairs().filter(|(key, _)| key == "q"));
     let news = search_hits(url, domain, terms, limit);
     tokio::pin!(news);
-    match tokio::time::timeout(Duration::from_secs(2), &mut news).await {
+    match tokio::time::timeout(Duration::from_millis(350), &mut news).await {
         Ok(Ok(hits)) => Ok((hits, false)),
         Ok(Err(_)) => Ok((web_candidates(alternate, domain, terms, limit).await?, true)),
         Err(_) => tokio::select! {
@@ -982,6 +1005,17 @@ mod tests {
 mod lookup_tests {
     use super::*;
     use std::borrow::Cow;
+
+    #[test]
+    fn organic_headlines_keep_direct_publisher_links_and_respect_site_scope() {
+        let raw = r#"<a href="https://example.org/promoted">广告</a>
+            <h3 class="vr-title"><a href="https://example.org/report">发布<em>消息</em></a></h3>
+            <h3 class="vr-title"><a href="/link?url=x">跳转</a></h3>
+            <h3 class="vr-title"><a href="https://elsewhere.org">其他</a></h3>"#;
+        let hits = public_links(raw, "example.org", "h3.vr-title > a[href]", "href");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "发布消息\nhttps://example.org/report");
+    }
 
     #[test]
     fn news_leads_point_to_publishers_instead_of_empty_redirects() {

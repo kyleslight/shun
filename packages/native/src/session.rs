@@ -648,7 +648,7 @@ async fn submit_inner(db: Shared, id: &str, input: V, live: bool) -> Result<V> {
         provider["boundedReplay"] = json!(true);
         provider["waitForRecovery"] = json!(true);
         // Keep the first decision in the same request as the answer or action.
-        // Honor explicit effort settings; delegated tasks select independently.
+        // Subsequent evidence review uses the configured effort.
         if provider["reasoningEffort"].is_null() {
             provider["reasoningEffort"] = json!("low");
         }
@@ -852,12 +852,18 @@ impl kernel::Host for Session<'_> {
             web::guide_lookups(&mut view);
             delegation::guide(&mut view);
         }
+        // Keep the opening and first action in one request. Retries of that
+        // request use the same settings. Tool results restore normal effort.
+        let mut provider = std::borrow::Cow::Borrowed(self.provider);
+        if self.personal && self.request_sent.get().is_none() {
+            provider.to_mut()["reasoningEffort"] = json!("off");
+        }
         let mut recovery = false;
         loop {
             let tokens = std::sync::OnceLock::new();
             let result = provider::complete(
                 Some(self.id),
-                self.provider,
+                &provider,
                 self.model,
                 &view,
                 &schemas,
