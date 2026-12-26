@@ -183,14 +183,16 @@ private func sendEvent(_ event: [String:Any]) {
 private struct VaultChallenge {
     let service: String
     let purpose: String
+    let action: String
 
     func ask(_ kind: String, detail: String = "", options: [String] = [], receive: @escaping (Fields) -> Void) {
         let key = Curve25519.KeyAgreement.PrivateKey()
         let encoded = key.publicKey.rawRepresentation.base64EncodedString()
         let binding = Data(("Shun Vault v1|" + service + "|" + kind + "|" + encoded).utf8)
-        sendEvent(["service":service,"kind":kind,"key":encoded,"purpose":purpose,"detail":detail,"options":options])
+        sendEvent(["action":action,"service":service,"kind":kind,"key":encoded,"purpose":purpose,"detail":detail,"options":options])
         DispatchQueue.global().async {
             guard let line = readLine(), line.count <= 8192 else { exit(1) }
+            if line == "withdraw" { return }
             let standard = line.replacingOccurrences(of:"-",with:"+").replacingOccurrences(of:"_",with:"/")
             guard let bytes = Data(base64Encoded: standard + String(repeating:"=",count:(4-standard.count%4)%4)),
                   bytes.count >= 60 else { exit(1) }
@@ -207,7 +209,7 @@ private struct VaultChallenge {
     }
 }
 
-private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
     static let domain = "appstoreconnect.apple.com"
     static let identity = "idmsa.apple.com"
     static var item: [String:Any] {
@@ -261,13 +263,84 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
     private var submitted = false
     private var tried = Set<String>()
 
+    private var manual = false
+    private let status = NSTextField(wrappingLabelWithString:"")
+    private let cover = NSView()
+    private lazy var takeover = NSButton(title:tr("Sign in on this Mac","在这台 Mac 上登录"),target:self,action:#selector(useMac))
+    private var phase = ""
+
+    private func update(_ state: String, _ message: String) {
+        phase = state
+        status.stringValue = message
+        if ["verifying","manual","stalled","creating"].contains(state) { sendEvent(["kind":state]) }
+    }
+
+    @objc private func useMac() {
+        guard !manual, !authenticated else { return }
+        manual = true
+        busy = false
+        account = ""; password = ""; save = false
+        cover.isHidden = true
+        takeover.isHidden = true
+        update("manual",tr("Continue on Apple’s page below. The iPhone request has closed.","请在下方 Apple 页面继续登录，手机请求已撤回。"))
+        window.makeFirstResponder(web)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        sendEvent(["kind":"cancelled"])
+        exit(0)
+    }
+
+    private func present() {
+        let frame = NSRect(x:0,y:0,width:840,height:650)
+        window = NSWindow(contentRect:frame,styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
+        window.isReleasedWhenClosed = false
+        window.title = "Shun Vault  ·  App Store Connect"
+        window.minSize = NSSize(width:560,height:460)
+        window.sharingType = .none
+        window.delegate = self
+        let content = window.contentView!
+        takeover.bezelStyle = .rounded
+        let bar = NSStackView(views:[status,takeover])
+        bar.spacing = 16
+        status.setContentHuggingPriority(.defaultLow, for:.horizontal)
+        takeover.setContentCompressionResistancePriority(.required, for:.horizontal)
+        for v in [web!,cover,bar] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo:content.leadingAnchor,constant:18),
+            bar.trailingAnchor.constraint(equalTo:content.trailingAnchor,constant:-18),
+            bar.topAnchor.constraint(equalTo:content.topAnchor,constant:12),
+            bar.heightAnchor.constraint(greaterThanOrEqualToConstant:30),
+            web.topAnchor.constraint(equalTo:bar.bottomAnchor,constant:12),
+            web.leadingAnchor.constraint(equalTo:content.leadingAnchor),
+            web.trailingAnchor.constraint(equalTo:content.trailingAnchor),
+            web.bottomAnchor.constraint(equalTo:content.bottomAnchor),
+            cover.topAnchor.constraint(equalTo:web.topAnchor),
+            cover.bottomAnchor.constraint(equalTo:web.bottomAnchor),
+            cover.leadingAnchor.constraint(equalTo:web.leadingAnchor),
+            cover.trailingAnchor.constraint(equalTo:web.trailingAnchor)
+        ])
+        update("opening",tr("Opening Apple sign-in…","正在打开 Apple 登录页…"))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps:true)
+    }
+
+    private func stalled() {
+        guard !manual, !authenticated, phase != "stalled" else { return }
+        update("stalled",tr("Apple sign-in has not advanced. Check the page below or continue on this Mac.","Apple 登录尚未完成。请查看下方页面，或在这台 Mac 上继续。"))
+    }
+
     func start() throws -> Never {
         guard let line = readLine(), let args = try? JSONDecoder().decode(Fields.self,from:Data(line.utf8)),
               let action = args["action"], ["sign_in","create_app"].contains(action) else { exit(1) }
         task = args
         let purpose = action == "sign_in" ? tr("Sign in on your Mac","在 Mac 上登录") :
             tr("New iOS app","新建 iOS App") + "\n" + ["name","bundleId","sku","language"].map { $0 + " · " + (args[$0] ?? "") }.joined(separator:"\n")
-        channel = VaultChallenge(service:Self.domain,purpose:purpose)
+        channel = VaultChallenge(service:Self.domain,purpose:purpose,action:action)
         var query = Self.item
         query[kSecReturnData as String] = true
         let context = LAContext()
@@ -291,12 +364,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         scripts.addUserScript(WKUserScript(source:Self.script,injectionTime:.atDocumentEnd,forMainFrameOnly:false,in:.defaultClient))
         web = WKWebView(frame:CGRect(x:0,y:0,width:1200,height:900),configuration:config)
         web.navigationDelegate = self
-        window = NSWindow(contentRect:web.frame,styleMask:[.borderless],backing:.buffered,defer:false)
-        window.contentView = web
-        window.ignoresMouseEvents = true
-        window.sharingType = .none
-        window.alphaValue = 0
-        window.orderBack(nil)
+        present()
         let restoring = DispatchGroup()
         for cookie in cookies {
             restoring.enter()
@@ -320,37 +388,54 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         let frame = message.frameInfo, origin = frame.securityOrigin
-        guard !busy, origin.protocol == "https", [0,443].contains(origin.port), web.url?.host == Self.domain,
+        guard origin.protocol == "https", [0,443].contains(origin.port), web.url?.host == Self.domain,
               let info = message.body as? [String:Any], let kind = info["kind"] as? String else { return }
         let login = origin.host == Self.identity && !frame.isMainFrame
         guard login || (origin.host == Self.domain && frame.isMainFrame) else { return }
+        if kind == "stalled" && login { stalled(); return }
+        if login && (manual || authenticated) { return }
+        if busy && kind == "apps" && !authenticated {
+            sendEvent(["kind":"manual"])
+            busy = false
+        }
+        guard !busy else { return }
         busy = true
         func deliver(_ answer: Fields) {
+            if login {
+                guard !self.manual && !self.authenticated else { return }
+                self.update("verifying",tr("Waiting for Apple to confirm sign-in…","正在等待 Apple 确认登录…"))
+            }
             self.busy = false
             self.web.callAsyncJavaScript("return window.applyAnswer(answer)",arguments:["answer":answer],in:frame,in:.defaultClient) { result in
-                if case .failure = result { exit(1) }
+                if case .failure = result { self.stalled() }
 
             }
         }
         if login {
             switch kind {
             case "account", "password":
-                if !account.isEmpty && !password.isEmpty && tried.insert(kind).inserted {
+                guard tried.insert(kind).inserted else { busy = false; stalled(); return }
+                if !account.isEmpty && !password.isEmpty {
                     deliver(["account":account,"password":password])
                 } else {
+                    update("login",tr("Enter your Apple Account on your iPhone or sign in here.","请在 iPhone 输入 Apple 账户，或在这台 Mac 上登录。"))
                     channel.ask("login",detail:Self.identity) { response in
+                        guard !self.manual && !self.authenticated else { return }
                         guard let user = response["account"], !user.isEmpty, let pass = response["password"], !pass.isEmpty else { exit(1) }
                         self.account = user; self.password = pass; self.save = response["remember"] == "yes"
-                        self.tried = [kind]
                         deliver(["account":user,"password":pass])
                     }
                 }
             case "code":
+                guard tried.insert(kind).inserted else { busy = false; stalled(); return }
+                update("code",tr("Enter the Apple verification code on your iPhone or continue here.","请在 iPhone 输入 Apple 验证码，或在这台 Mac 上继续。"))
                 channel.ask("code",detail:Self.identity) { response in
                     guard let code = response["code"], code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else { exit(1) }
                     deliver(["code":code])
                 }
-            case "page": choose(info, deliver)
+            case "page":
+                update("page",tr("Apple needs your confirmation on iPhone or Mac.","请在 iPhone 或 Mac 上完成 Apple 确认。"))
+                choose(info, deliver)
             default: busy = false
             }
             return
@@ -361,10 +446,14 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
             deliver(resume)
         } else if kind == "apps" {
             authenticated = true
+            takeover.isHidden = true
+            cover.isHidden = false
+            update("ok",tr("Signed in to App Store Connect","App Store Connect 已登录"))
             web.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
                 if self.save { do { try self.remember(cookies) } catch { exit(1) } }
                 self.password = ""
                 if self.task["action"] == "sign_in" { sendEvent(["kind":"signed_in"]); exit(0) }
+                self.update("creating",tr("Preparing your app record…","正在准备 App 记录…"))
                 deliver(self.task)
             }
         } else if authenticated && kind == "approve" && !submitted {
@@ -398,13 +487,31 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
       const fill = (el,value) => {
         const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
         el.focus();
+        if (auth && document.activeElement === el) {
+          el.select();
+          if (document.execCommand("insertText",false,value)) return;
+        }
         Object.getOwnPropertyDescriptor(proto,"value").set.call(el,value);
-        for (const type of ["input","change"]) el.dispatchEvent(new Event(type,{bubbles:true}));
+        el.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText"}));
+        el.dispatchEvent(new KeyboardEvent("keyup",{bubbles:true}));
+        el.dispatchEvent(new Event("change",{bubbles:true}));
         el.blur();
       };
+      const attempted = new Set();
       let pending, task, pauseUntil = 0, clicks = new Set(), started = Date.now(), submitted = false;
       const ask = (kind, apply, extra={}) => {
         if (pending) return;
+        if (auth) {
+          const step = kind === "page" ? JSON.stringify(extra.options) : kind;
+          if (attempted.has(step)) {
+            if (Date.now()-started > 15000 && !attempted.has("stalled"+step)) {
+              attempted.add("stalled"+step);
+              webkit.messageHandlers.vault.postMessage({kind:"stalled"});
+            }
+            return;
+          }
+          attempted.add(step);
+        }
         pending = apply;
         webkit.messageHandlers.vault.postMessage({kind,...extra});
       };
@@ -439,9 +546,18 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         if (visible(submit) && (visible(user) || visible(pass))) {
           const password = visible(pass) && !pass.closest('[aria-hidden="true"]') && !pass.disabled && getComputedStyle(pass).opacity !== "0";
           ask(password ? "password" : "account", a => {
-            if (visible(user) && !user.readOnly && !user.disabled && user.value !== a.account) fill(user,a.account);
-            if (password) fill(pass,a.password);
-            setTimeout(()=>{ if (visible(submit) && !submit.disabled) submit.click() },300);
+            const user = document.querySelector("#account_name_text_field");
+            const pass = document.querySelector("#password_text_field");
+            const submit = document.querySelector("#sign-in");
+            if (!password && visible(user) && !user.readOnly && !user.disabled && user.value !== a.account) fill(user,a.account);
+            if (password && visible(pass)) fill(pass,a.password);
+            const until = Date.now()+4000;
+            const advance = () => {
+              if (!visible(submit) || password !== (visible(pass) && !pass.closest('[aria-hidden="true"]') && !pass.disabled && getComputedStyle(pass).opacity !== "0")) return;
+              if (!submit.disabled && submit.getAttribute("aria-disabled") !== "true") submit.click();
+              else if (Date.now()<until) setTimeout(advance,200);
+            };
+            setTimeout(advance,250);
           });
           return;
         }

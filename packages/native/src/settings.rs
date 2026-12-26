@@ -140,7 +140,7 @@ pub fn request(s: &mut State, m: &str, i: &mut V) -> Result<V> {
                 .filter(|x| x["taskId"] == "shun-personal-assistant")
                 .collect();
             return Ok(
-                json!({"vaultRequest":vault::pending(),"schedules":schedules,"runs":runs,"memories":memories.iter().skip(a).take(limit).collect::<Vec<_>>(),"nextRunsOffset":(tasks.len()>r+limit).then_some(r+limit),"nextMemoriesOffset":(memories.len()>a+limit).then_some(a+limit)}),
+                json!({"vaultRequest":vault::pending(),"vaultStatus":vault::status(),"schedules":schedules,"runs":runs,"memories":memories.iter().skip(a).take(limit).collect::<Vec<_>>(),"nextRunsOffset":(tasks.len()>r+limit).then_some(r+limit),"nextMemoriesOffset":(memories.len()>a+limit).then_some(a+limit)}),
             );
         }
         "assistant.memory.update" => {

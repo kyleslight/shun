@@ -171,6 +171,34 @@ fn account_requests_are_one_use_and_cancel_with_the_owner() {
     assert!(rx.try_recv().unwrap().is_some());
 }
 
+type Status = (&'static str, std::time::Instant);
+static STATUS: Mutex<Option<Status>> = Mutex::new(None);
+
+fn set_status(state: &'static str) {
+    *STATUS.lock().unwrap() = Some((state, std::time::Instant::now()));
+}
+
+pub fn status() -> Option<&'static str> {
+    let (state, at) = (*STATUS.lock().unwrap())?;
+    let ttl = match state {
+        "signed_in" | "created" | "failed" | "cancelled" | "expired" => 12,
+        _ => 900,
+    };
+    (at.elapsed().as_secs() < ttl).then_some(state)
+}
+
+struct SessionStatus;
+impl Drop for SessionStatus {
+    fn drop(&mut self) {
+        if !matches!(
+            status(),
+            Some("signed_in" | "created" | "cancelled" | "expired")
+        ) {
+            set_status("failed");
+        }
+    }
+}
+
 pub async fn app_store_connect(args: &V) -> Result<String> {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -197,24 +225,75 @@ pub async fn app_store_connect(args: &V) -> Result<String> {
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     input.write_all(format!("{args}\n").as_bytes()).await?;
-    tokio::time::timeout(Duration::from_secs(900),async {
-        loop {
-            let line=output.next_line().await?.context("Vault session ended")?;
-            let info:V=serde_json::from_str(&line)?;
-            match text(&info,"kind") {
-                "signed_in" if !creating => return Ok("Signed in to App Store Connect in Vault.".to_owned()),
-                "created" if creating => {
-                    let id=text(&info,"appId");
-                    ensure!(!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),"Cannot verify app record");
-                    return Ok(format!("App created: https://appstoreconnect.apple.com/apps/{id}"))
-                }
-                "login"|"code"|"approve"|"page" => {
-                    let (_ticket,rx)=begin(Some(info))?;
-                    let answer=rx.await?.context("Vault request cancelled. Do not retry.")?;
-                    input.write_all(format!("{answer}\n").as_bytes()).await?;
-                }
-                _=>bail!("App Store Connect could not confirm the operation. Check the app list before retrying."),
+    set_status("opening");
+    let _cleanup = SessionStatus;
+    let deadline = tokio::time::sleep(Duration::from_secs(900));
+    tokio::pin!(deadline);
+    let mut pending: Option<(Ticket, oneshot::Receiver<Option<String>>)> = None;
+    let mut login_asked = false;
+    loop {
+        let line = tokio::select! {
+            _ = &mut deadline => {
+                set_status("expired");
+                bail!("Sign-in expired without confirmation. Do not retry.")
             }
+            line = output.next_line() => line?.context("Vault session ended without confirmation")?,
+            reply = async { (&mut pending.as_mut().unwrap().1).await }, if pending.is_some() => {
+                pending = None;
+                let Some(answer) = reply? else {
+                    set_status("cancelled");
+                    bail!("Vault request cancelled. Do not retry.")
+                };
+                set_status("verifying");
+                input.write_all(format!("{answer}\n").as_bytes()).await?;
+                continue
+            }
+        };
+        let info: V = serde_json::from_str(&line)?;
+        match text(&info, "kind") {
+            "signed_in" if !creating => {
+                set_status("signed_in");
+                return Ok("App Store Connect sign-in verified. No app was created.".to_owned());
+            }
+            "created" if creating => {
+                let id = text(&info, "appId");
+                ensure!(
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
+                    "Cannot verify app record"
+                );
+                set_status("created");
+                return Ok(format!(
+                    "App created: https://appstoreconnect.apple.com/apps/{id}"
+                ));
+            }
+            "manual" => {
+                if pending.take().is_some() {
+                    input.write_all(b"withdraw\n").await?;
+                }
+                set_status("manual")
+            }
+            "cancelled" => {
+                set_status("cancelled");
+                bail!("Sign-in cancelled. Do not retry.")
+            }
+            "stalled" => set_status("stalled"),
+            "verifying" => set_status("verifying"),
+            "creating" => set_status("creating"),
+            "login" | "code" | "approve" | "page" => {
+                ensure!(pending.is_none(), "A Vault request is already pending");
+                if info["kind"] == "login" {
+                    ensure!(
+                        !login_asked,
+                        "Sign-in did not advance. Do not request the password again."
+                    );
+                    login_asked = true;
+                }
+                set_status("waiting");
+                pending = Some(begin(Some(info))?);
+            }
+            _ => bail!(
+                "App Store Connect could not confirm the operation. Do not retry automatically."
+            ),
         }
-    }).await.context("Vault session expired")?
+    }
 }
