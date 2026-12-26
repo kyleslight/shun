@@ -480,7 +480,7 @@ impl Desktop {
                 d.pl(px(84.)).child(
                     button("show-side", 28.)
                         .child(icon!("panel-left-open", 16.))
-                        .on_click(cx.listener(|s, _, _, cx| s.toggle_sidebar(cx))),
+                        .on_click(cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx))),
                 )
             });
         for (key, label) in [("plugins", "Plugins"), ("skills", "Skills")] {

@@ -13,6 +13,11 @@ pub fn ease(t: f32) -> f32 {
     }
     u * (2.4 + u * (-1.8 + 0.4 * u))
 }
+pub const MIN_CHAT: f32 = 480.;
+pub fn sidebar_limit(viewport: f32, rail: f32) -> f32 {
+    (viewport - rail - MIN_CHAT).max(0.)
+}
+
 pub fn clamp_width(width: f32) -> f32 {
     width.round().clamp(220., 420.)
 }
@@ -56,7 +61,13 @@ pub struct Transition {
     from: (f32, f32),
 }
 impl Desktop {
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_sidebar(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.sidebar {
+            let required = px(MIN_CHAT + self.ui.width + self.rail_width());
+            if w.viewport_size().width < required {
+                w.resize(size(required, w.viewport_size().height));
+            }
+        }
         let from = self.sidebar_progress();
         self.ui.transition = Some(Transition {
             start: Instant::now(),
@@ -113,6 +124,9 @@ mod tests {
     use super::{clamp_width, ease};
     #[test]
     fn sidebar_matches_reference_bounds_and_motion() {
+        assert_eq!(super::sidebar_limit(429., 0.), 0.);
+        assert_eq!(super::sidebar_limit(738., 38.), 220.);
+        assert_eq!(super::sidebar_limit(800., 0.), 320.);
         assert_eq!(clamp_width(210.), 220.);
         assert_eq!(clamp_width(500.), 420.);
         assert_eq!(clamp_width(305.6), 306.);

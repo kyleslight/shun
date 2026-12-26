@@ -604,7 +604,7 @@ impl Desktop {
                 .text_color(crate::theme::color(0x7b7b7b)),
             )
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|s, _, _, cx| s.toggle_sidebar(cx)))
+            .on_click(cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)))
     }
     pub fn header(&self, w: &Window, cx: &Context<Self>) -> Div {
         let mut head = div()

@@ -1131,6 +1131,13 @@ fn row(id: impl Into<ElementId>) -> Stateful<Div> {
 }
 impl Render for Desktop {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let limit = motion::sidebar_limit(f32::from(w.viewport_size().width), self.rail_width());
+        if self.ui.width > limit && (self.sidebar || self.ui.transition.is_some()) {
+            self.sidebar = false;
+            self.ui.transition = None;
+            self.ui.resizing = None;
+            self.ui.divider_hover = false;
+        }
         if self.shortcut.reading()
             && (self.ui.panel != "settings"
                 || self.prefs.page != "shortcuts"
@@ -1358,7 +1365,8 @@ impl Render for Desktop {
                 if let Some(offset) = s.ui.resizing
                     && e.dragging()
                 {
-                    s.ui.width = motion::clamp_width(f32::from(e.position.x) + offset);
+                    let max = motion::sidebar_limit(f32::from(w.viewport_size().width), s.rail_width());
+                    s.ui.width = motion::clamp_width(f32::from(e.position.x) + offset).min(max.max(220.));
                     cx.notify()
                 }
             }))
@@ -1452,6 +1460,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 focus: !idle_probe,
+                window_min_size: Some(size(px(motion::MIN_CHAT), px(420.))),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Shun".into()),
