@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "presentations",
+  "name": "Presentations",
+  "publisher": "Shun",
+  "version": "1.0.0",
+  "description": "Create editable PowerPoint decks with company templates, native charts and slide previews.",
+  "distribution": "required",
+  "icon": "icon.svg",
+  "runtime": { "workspace": "optional" },
+  "permissions": [],
+  "contributes": { "skills": [{ "path": "skills" }] }
+}

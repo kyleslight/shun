@@ -5,7 +5,9 @@ description: Create editable PowerPoint presentations with slide layout previews
 
 # Presentations
 
-Discover `presentation_create` with `plugin_tool_search`. It ships with Shun Desktop and creates editable text and shapes plus PNG previews from a JSON layout, without Python, an office installation, or a preview server.
+For company templates, charts, images and full-deck reviews, use the Presentations plugin guide in `plugins/presentations/skills/shun-presentations/SKILL.md` under the application resources root.
+
+For basic custom shapes when `presentation_create` is available via `plugin_tool_search`, it creates editable text and shapes plus PNG previews from a JSON layout, without Python, an office installation, or a preview server.
 
 Write a JSON source in the task workspace, then call the tool with `input_path` and a separate `.pptx` `output_path`. Reuse and edit this source for revisions. The tool reads current file contents on every call.
 
