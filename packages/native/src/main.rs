@@ -28,6 +28,7 @@ fn resources() -> Result<PathBuf> {
 }
 mod delegation;
 mod vault;
+mod browser;
 mod recall;
 mod research;
 use anyhow::{Context, Result, bail, ensure};
@@ -231,6 +232,9 @@ async fn serve() -> Result<()> {
     }
     let db = Arc::new(Mutex::new(State::load()?));
     maintenance::start(db.clone());
+    if env::var_os("SHUN_HOME").is_none() && env::var_os("SHUN_USER_DATA").is_none() {
+        tokio::spawn(browser::listen());
+    }
     #[allow(unused_mut)]
     let mut listener = Server::bind(socket())?;
     tokio::spawn(schedules::watch(db.clone()));

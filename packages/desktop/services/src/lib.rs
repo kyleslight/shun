@@ -16,7 +16,6 @@ mod projection;
 mod transport;
 pub use paths::data as profile_dir;
 use paths::*;
-mod browser;
 mod display;
 pub use display::render_text;
 mod media;
@@ -129,7 +128,6 @@ impl Desktop {
     pub fn start() -> Self {
         let mut app = Self::default();
         if std::env::var_os("SHUN_HOME").is_none() && std::env::var_os("SHUN_USER_DATA").is_none() {
-            tokio::spawn(browser::listen());
             app.devices.start();
         }
         app

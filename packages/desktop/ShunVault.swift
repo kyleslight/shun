@@ -470,6 +470,11 @@ private enum WebsiteLogin {
                 return
             }
         }
+        if args["session"] == "current" {
+            if changed { sites[host] = provider; try save(sites) }
+            sendEvent(["result":"current","site":host,"provider":provider])
+            return
+        }
         let bundle = URL(fileURLWithPath:"/Applications/Google Chrome.app")
         var code: SecStaticCode?
         var requirement: SecRequirement?

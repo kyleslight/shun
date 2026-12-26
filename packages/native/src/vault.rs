@@ -96,7 +96,7 @@ pub fn register_web(tools: &mut Vec<V>) {
     #[cfg(target_os = "macos")]
     tools.push(json!({"type":"function","function":{
         "name":"vault_website",
-        "description":"Open a site for requested federated sign-in using the same dedicated Chrome profile across visits. Use only the destination hostname, never a login or callback URL. Omit provider to reuse the saved method unless the user specifies one. Launch is not proof of sign-in. Vault attempts the login controls itself. Do not open additional windows, repeat the attempt, or direct the user to a Mac. Report only confirmed progress. Never request credentials in chat.",
+        "description":"Use Vault for requested federated sign-in in the configured browser session. Use only the destination hostname, never a login or callback URL. Omit provider to reuse the saved method unless the user specifies one. Launch is not proof of sign-in. Vault attempts the login controls itself. Do not open additional windows, repeat the attempt, or direct the user to a Mac. Report only confirmed progress. Never request credentials in chat.",
         "parameters":{"type":"object","properties":{"site":{"type":"string","maxLength":253},"provider":{"enum":["Google","Apple","Microsoft","GitHub"],"type":"string"}},"required":["site"],"additionalProperties":false}
     }}));
     #[cfg(not(target_os = "macos"))]
@@ -187,7 +187,7 @@ fn set_status(state: &'static str) {
 pub fn status() -> Option<&'static str> {
     let (state, at) = (*STATUS.lock().unwrap())?;
     let ttl = match state {
-        "signed_in" | "created" | "failed" | "cancelled" | "expired" | "website_attention" | "website_cancelled" => 12,
+        "signed_in" | "created" | "failed" | "cancelled" | "expired" | "website_confirmed" | "website_attention" | "website_cancelled" => 12,
         _ => 900,
     };
     (at.elapsed().as_secs() < ttl).then_some(state)
@@ -198,7 +198,7 @@ impl Drop for SessionStatus {
     fn drop(&mut self) {
         if !matches!(
             status(),
-            Some("signed_in" | "created" | "cancelled" | "expired" | "website_cancelled" | "website_attention")
+            Some("signed_in" | "created" | "cancelled" | "expired" | "website_cancelled" | "website_attention" | "website_confirmed")
         ) {
             set_status("failed");
         }
@@ -323,7 +323,11 @@ pub async fn website(args: &V) -> Result<String> {
         .spawn()?;
     let mut input = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    input.write_all(format!("{args}\n").as_bytes()).await?;
+    let mut request = json!({"site":text(args,"site")});
+    if let Some(provider) = args.get("provider") { request["provider"]=provider.clone() }
+    let current=fs::read_to_string(home().join("website-session")).is_ok_and(|s|s.trim()=="current");
+    if current {request["session"]=json!("current")}
+    input.write_all(format!("{request}\n").as_bytes()).await?;
     let mut pending: Option<(Ticket, oneshot::Receiver<Option<String>>)> = None;
     let deadline = tokio::time::sleep(Duration::from_secs(300));
     tokio::pin!(deadline);
@@ -362,6 +366,13 @@ pub async fn website(args: &V) -> Result<String> {
         match text(&info,"result") {
             "choose_provider" => return Ok("No saved method. Ask which sign-in provider to use.".into()),
             "cancelled" => bail!("Cancelled. Do not retry."),
+            "current" if current => {
+                drop(pending);
+                set_status("website_received");
+                let step=browser::sign_in(text(&info,"site"),text(&info,"provider")).await?;
+                set_status(if matches!(step,"google_and_site_session"|"account_controls") {"website_confirmed"} else {"website_attention"});
+                return Ok(format!("Website session check: {step}. google_and_site_session means the chosen Google account matched and the site showed account controls on both visits after closing and reopening its tab. account_controls means only site session evidence on both visits. Neither proves a new OAuth grant or which identity the site linked. Other results are unverified. Do not repeat, open another window or ask for credentials."))
+            }
             "launched" => return Ok(format!("Chrome launched for {}. Preferred sign-in method: {}. Step: {}. Sign-in is unverified. Never ask for secrets in chat or retry a sign-in that has started.",text(&info,"site"),text(&info,"provider"),text(&info,"step"))),
             _ => bail!("Website sign-in unavailable"),
         }
