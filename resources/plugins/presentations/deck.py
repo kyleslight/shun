@@ -23,6 +23,7 @@ from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import PP_PLACEHOLDER
 from pptx.enum.text import MSO_AUTO_SIZE, MSO_ANCHOR, PP_ALIGN
 from pptx.oxml.ns import qn
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
@@ -272,6 +273,16 @@ def build(source, output):
                     ea = OxmlElement('a:ea')
                     props.insert_element_before(ea, 'a:cs', 'a:sym', 'a:hlinkClick', 'a:hlinkMouseOver', 'a:extLst')
                 ea.set('typeface', face)
+    # iOS Office Import requires an explicit notes master reference even when
+    # the presentation relationship and all per-slide notes are already present.
+    root = deck._element
+    master = next((r for r in deck.part.rels.values() if r.reltype == RT.NOTES_MASTER), None)
+    if master and root.find(qn('p:notesMasterIdLst')) is None:
+        refs = OxmlElement('p:notesMasterIdLst')
+        ref = OxmlElement('p:notesMasterId')
+        ref.set(qn('r:id'), master.rId)
+        refs.append(ref)
+        root.insert_element_before(refs, 'p:handoutMasterIdLst', 'p:sldIdLst', 'p:sldSz', 'p:notesSz')
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         path = Path(tmp) / 'deck.pptx'
