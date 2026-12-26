@@ -2,7 +2,7 @@ import AppKit
 import Security
 import LocalAuthentication
 
-// This process accepts no caller-supplied destinations, request bodies or headers.
+// Credential submission uses fixed destinations. Federated websites open in Chrome.
 // Only public results and short-lived challenges cross the process boundary.
 enum VaultError: Error { case unavailable }
 struct Account: Codable {
@@ -111,7 +111,7 @@ func addAccount() throws {
 }
 
 func run() throws {
-    guard CommandLine.arguments.count == 2, management || ["github-account","app-store-connect"].contains(CommandLine.arguments[1]) else { exit(1) }
+    guard CommandLine.arguments.count == 2, management || ["github-account","app-store-connect","website"].contains(CommandLine.arguments[1]) else { exit(1) }
     let parent = getppid()
     let parentName = management ? "shun-desktop" : "shun"
     var peer: SecCode?
@@ -132,9 +132,15 @@ func run() throws {
     if CommandLine.arguments[1] == "app-store-connect" {
         try AppleSession().start()
     }
+    if CommandLine.arguments[1] == "website" {
+        guard let line = readLine(), line.utf8.count < 1024 else { throw VaultError.unavailable }
+        try WebsiteLogin.open(JSONDecoder().decode(Fields.self,from:Data(line.utf8)))
+        return
+    }
     if management {
-        switch prompt("Shun Vault",tr("Choose a service", "选择服务"),["GitHub","App Store Connect",cancel]) {
+        switch prompt("Shun Vault",tr("Choose a service", "选择服务"),["GitHub","App Store Connect",tr("Website sign-ins","网站登录"),cancel]) {
         case 0: break
+        case 2: try WebsiteLogin.manage(); return
         case 1:
             if prompt("App Store Connect",tr("Remove saved sign-in details from this Mac?", "移除这台 Mac 保存的登录信息？"),[tr("Remove","移除"),cancel]) == 0 {
                 try AppleSession.forget()
@@ -178,6 +184,93 @@ private func sendEvent(_ event: [String:Any]) {
     guard var data = try? JSONSerialization.data(withJSONObject:event) else { exit(1) }
     data.append(10)
     FileHandle.standardOutput.write(data)
+}
+
+// Remember the user's choice, never a provider password or a site's OAuth grant.
+// The same Chrome data directory survives app upgrades and normal browser exits.
+private enum WebsiteLogin {
+    static let providers = ["Google","Apple","Microsoft","GitHub"]
+    static var key: [String:Any] {
+        var item = Storage.key
+        item[kSecAttrService as String] = "app.shun.vault.websites.v1"
+        item[kSecAttrAccount as String] = "providers"
+        return item
+    }
+
+    static func load() throws -> Fields {
+        var query = key
+        query[kSecReturnData as String] = true
+        var raw: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary,&raw)
+        if status == errSecItemNotFound { return [:] }
+        guard status == errSecSuccess, let data = raw as? Data else { throw VaultError.unavailable }
+        return try JSONDecoder().decode(Fields.self,from:data)
+    }
+
+    static func save(_ sites:Fields) throws {
+        let attributes = [kSecValueData as String:try JSONEncoder().encode(sites)]
+        let status = SecItemUpdate(key as CFDictionary,attributes as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound,
+              SecItemAdd(key.merging(attributes){ _,v in v } as CFDictionary,nil) == errSecSuccess else { throw VaultError.unavailable }
+    }
+
+    static func manage() throws {
+        var sites = try load()
+        let title = tr("Website sign-ins","网站登录")
+        let names = sites.keys.sorted()
+        guard !names.isEmpty else {
+            _ = prompt(title,tr("No saved sign-in methods.","还没有保存的网站登录方式。"),[tr("Done","完成")])
+            return
+        }
+        let menu = NSPopUpButton(frame:NSRect(x:0,y:0,width:320,height:28))
+        menu.addItems(withTitles:names.map { $0 + " · " + sites[$0]! })
+        if prompt(title,tr("Forgetting a method leaves the website signed in. Sign out in Chrome to end its session.","忘记登录方式后，网站仍可能保持登录。要退出账户，请在 Chrome 的网站中退出。"),[tr("Forget method","忘记登录方式"),tr("Done","完成")],menu) == 0,
+           names.indices.contains(menu.indexOfSelectedItem) {
+            sites.removeValue(forKey:names[menu.indexOfSelectedItem])
+            try save(sites)
+        }
+    }
+
+    static func open(_ args:Fields) throws {
+        guard let host = args["site"]?.lowercased(), host.utf8.count <= 253,
+              host.range(of:#"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}\z"#,options:.regularExpression) != nil
+        else { throw VaultError.unavailable }
+        var sites = try load()
+        guard let provider = args["provider"] ?? sites[host] else {
+            sendEvent(["result":"choose_provider"])
+            return
+        }
+        guard providers.contains(provider) else { throw VaultError.unavailable }
+        let changed = sites[host] != provider
+        if changed {
+            let title = tr("Use ","使用 ") + provider + tr(" for "," 登录 ") + host + "?"
+            let message = tr("Shun will remember this choice and open the site in a separate Chrome profile. Complete sign-in there.","Shun 会记住这个选择，并用独立的 Chrome 窗口打开网站。请在该窗口完成登录。")
+            guard prompt(title,message,[tr("Remember and open","记住并打开"),tr("Cancel","取消")]) == 0 else {
+                sendEvent(["result":"cancelled"])
+                return
+            }
+        }
+        let bundle = URL(fileURLWithPath:"/Applications/Google Chrome.app")
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        let rule = #"anchor apple generic and identifier "com.google.Chrome" and certificate leaf[subject.OU] = "EQHXZ8M8AV""#
+        guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == 0, let code,
+              SecRequirementCreateWithString(rule as CFString, [], &requirement) == 0,
+              SecStaticCodeCheckValidity(code, [], requirement) == 0 else { throw VaultError.unavailable }
+        let profile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Shun/Vault/Website Browser")
+        try FileManager.default.createDirectory(at:profile,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let browser = Process()
+        browser.executableURL = bundle.appendingPathComponent("Contents/MacOS/Google Chrome")
+        browser.arguments = ["--user-data-dir="+profile.path,"--no-first-run","--no-default-browser-check","--disable-sync","https://"+host+"/"]
+        browser.environment = ["HOME":FileManager.default.homeDirectoryForCurrentUser.path,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin","TMPDIR":NSTemporaryDirectory()]
+        browser.standardInput = FileHandle.nullDevice
+        browser.standardOutput = FileHandle.nullDevice
+        browser.standardError = FileHandle.nullDevice
+        try browser.run()
+        if changed { sites[host] = provider; try save(sites) }
+        sendEvent(["result":"launched","site":host,"provider":provider])
+    }
 }
 
 private struct VaultChallenge {
@@ -264,9 +357,10 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
     private var tried = Set<String>()
 
     private var manual = false
+    private var loginFrame: WKFrameInfo?
     private let status = NSTextField(wrappingLabelWithString:"")
     private let cover = NSView()
-    private lazy var takeover = NSButton(title:tr("Sign in on this Mac","在这台 Mac 上登录"),target:self,action:#selector(useMac))
+    private lazy var takeover = NSButton(title:tr("Continue here instead","改用这台 Mac"),target:self,action:#selector(useMac))
     private var phase = ""
 
     private func update(_ state: String, _ message: String) {
@@ -283,6 +377,9 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         cover.isHidden = true
         takeover.isHidden = true
         update("manual",tr("Continue on Apple’s page below. The iPhone request has closed.","请在下方 Apple 页面继续登录，手机请求已撤回。"))
+        if let frame = loginFrame {
+            web.evaluateJavaScript("window.stopVault?.()", in:frame, in:.defaultClient, completionHandler:nil)
+        }
         window.makeFirstResponder(web)
     }
 
@@ -338,7 +435,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         guard let line = readLine(), let args = try? JSONDecoder().decode(Fields.self,from:Data(line.utf8)),
               let action = args["action"], ["sign_in","create_app"].contains(action) else { exit(1) }
         task = args
-        let purpose = action == "sign_in" ? tr("Sign in on your Mac","在 Mac 上登录") :
+        let purpose = action == "sign_in" ? tr("Confirm sign-in on this iPhone","在这部 iPhone 上确认登录") :
             tr("New iOS app","新建 iOS App") + "\n" + ["name","bundleId","sku","language"].map { $0 + " · " + (args[$0] ?? "") }.joined(separator:"\n")
         channel = VaultChallenge(service:Self.domain,purpose:purpose,action:action)
         var query = Self.item
@@ -392,6 +489,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
               let info = message.body as? [String:Any], let kind = info["kind"] as? String else { return }
         let login = origin.host == Self.identity && !frame.isMainFrame
         guard login || (origin.host == Self.domain && frame.isMainFrame) else { return }
+        if login { loginFrame = frame }
         if kind == "stalled" && login { stalled(); return }
         if login && (manual || authenticated) { return }
         if busy && kind == "apps" && !authenticated {
@@ -403,7 +501,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         func deliver(_ answer: Fields) {
             if login {
                 guard !self.manual && !self.authenticated else { return }
-                self.update("verifying",tr("Waiting for Apple to confirm sign-in…","正在等待 Apple 确认登录…"))
+                self.update("verifying",tr("Received. Waiting for Apple…","已收到，正在等待 Apple 确认…"))
             }
             self.busy = false
             self.web.callAsyncJavaScript("return window.applyAnswer(answer)",arguments:["answer":answer],in:frame,in:.defaultClient) { result in
@@ -418,7 +516,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
                 if !account.isEmpty && !password.isEmpty {
                     deliver(["account":account,"password":password])
                 } else {
-                    update("login",tr("Enter your Apple Account on your iPhone or sign in here.","请在 iPhone 输入 Apple 账户，或在这台 Mac 上登录。"))
+                    update("login",tr("Enter your Apple Account and password in Shun on your iPhone.","请在 iPhone 的 Shun 中输入 Apple 账户和密码。"))
                     channel.ask("login",detail:Self.identity) { response in
                         guard !self.manual && !self.authenticated else { return }
                         guard let user = response["account"], !user.isEmpty, let pass = response["password"], !pass.isEmpty else { exit(1) }
@@ -428,13 +526,13 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
                 }
             case "code":
                 guard tried.insert(kind).inserted else { busy = false; stalled(); return }
-                update("code",tr("Enter the Apple verification code on your iPhone or continue here.","请在 iPhone 输入 Apple 验证码，或在这台 Mac 上继续。"))
+                update("code",tr("Tap Allow on your trusted device. Enter the 6-digit code in Shun on your iPhone.","在受信任的设备上点「允许」，再到 iPhone 的 Shun 中输入 6 位验证码。"))
                 channel.ask("code",detail:Self.identity) { response in
                     guard let code = response["code"], code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else { exit(1) }
                     deliver(["code":code])
                 }
             case "page":
-                update("page",tr("Apple needs your confirmation on iPhone or Mac.","请在 iPhone 或 Mac 上完成 Apple 确认。"))
+                update("page",tr("Choose an option in Shun on your iPhone.","请在 iPhone 的 Shun 中选择下一步。"))
                 choose(info, deliver)
             default: busy = false
             }
@@ -497,6 +595,14 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         el.dispatchEvent(new Event("change",{bubbles:true}));
         el.blur();
       };
+      let stopped = false, interaction = 0;
+      window.stopVault = () => { stopped = true; pending = null };
+      for (const event of ["pointerdown","keydown","submit"]) {
+        document.addEventListener(event, () => { interaction++ }, true);
+      }
+      const ready = el => visible(el) && !el.matches(":disabled") &&
+        !el.closest('[aria-hidden="true"],[aria-busy="true"],[aria-disabled="true"]') &&
+        getComputedStyle(el).pointerEvents !== "none";
       const attempted = new Set();
       let pending, task, pauseUntil = 0, clicks = new Set(), started = Date.now(), submitted = false;
       const ask = (kind, apply, extra={}) => {
@@ -535,8 +641,14 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         if (code.length === 6 || code.length === 1 && code[0].maxLength !== 1) {
           ask("code", a => {
             code.forEach((input,i) => fill(input,code.length === 1 ? a.code : a.code[i]));
-            const verify = document.querySelector('#verify-code,button[type=submit]');
-            if (visible(verify) && !verify.disabled) verify.click();
+            // Apple normally advances on the last digit. Only use an explicit
+            // verification control when the original form is still waiting.
+            const version = interaction;
+            setTimeout(() => {
+              const verify = document.querySelector("#verify-code");
+              if (!stopped && version === interaction && ready(verify) &&
+                  code.every(ready) && code.map(e=>e.value).join("") === a.code) verify.click();
+            },800);
           });
           return;
         }
@@ -544,20 +656,32 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
         const pass = document.querySelector("#password_text_field");
         const submit = document.querySelector("#sign-in");
         if (visible(submit) && (visible(user) || visible(pass))) {
-          const password = visible(pass) && !pass.closest('[aria-hidden="true"]') && !pass.disabled && getComputedStyle(pass).opacity !== "0";
+          const password = !!visible(pass) && !pass.closest('[aria-hidden="true"]') && !pass.disabled && getComputedStyle(pass).opacity !== "0";
           ask(password ? "password" : "account", a => {
             const user = document.querySelector("#account_name_text_field");
             const pass = document.querySelector("#password_text_field");
-            const submit = document.querySelector("#sign-in");
-            if (!password && visible(user) && !user.readOnly && !user.disabled && user.value !== a.account) fill(user,a.account);
-            if (password && visible(pass)) fill(pass,a.password);
-            const until = Date.now()+4000;
+            const field = password ? pass : user;
+            if (!visible(field) || field.disabled || field.readOnly) return;
+            if (password && user?.value && user.value.trim().toLowerCase() !== a.account.trim().toLowerCase()) return;
+            const expected = password ? a.password : a.account;
+            const version = interaction;
+            if (field.value !== expected) fill(field,expected);
+            field.blur();
+            const until = Date.now()+5000;
+            let candidate, since;
             const advance = () => {
-              if (!visible(submit) || password !== (visible(pass) && !pass.closest('[aria-hidden="true"]') && !pass.disabled && getComputedStyle(pass).opacity !== "0")) return;
-              if (!submit.disabled && submit.getAttribute("aria-disabled") !== "true") submit.click();
-              else if (Date.now()<until) setTimeout(advance,200);
+              if (stopped || version !== interaction || !visible(field) || field.value !== expected) return;
+              const button = document.querySelector("#sign-in");
+              const currentPass = document.querySelector("#password_text_field");
+              const atPassword = !!(visible(currentPass) && !currentPass.closest('[aria-hidden="true"]') &&
+                !currentPass.disabled && getComputedStyle(currentPass).opacity !== "0");
+              if (password !== atPassword) return;
+              if (!ready(button)) candidate = null;
+              else if (button !== candidate) { candidate = button; since = Date.now() }
+              else if (Date.now()-since >= 400) { button.click(); return }
+              if (Date.now()<until) setTimeout(advance,100);
             };
-            setTimeout(advance,250);
+            setTimeout(advance,100);
           });
           return;
         }
@@ -620,7 +744,7 @@ private final class AppleSession: NSObject, WKScriptMessageHandler, WKNavigation
           choose(choices,dialog.innerText.slice(0,500));
         }
       }
-      setInterval(()=>{ if (!pending && Date.now() >= pauseUntil) auth ? signIn() : apps() },650);
+      setInterval(()=>{ if (!stopped && !pending && Date.now() >= pauseUntil) auth ? signIn() : apps() },650);
     })()
     """#
 }

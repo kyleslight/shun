@@ -93,6 +93,12 @@ pub fn resolve(input: &V) -> Result<V> {
 }
 
 pub fn register_web(tools: &mut Vec<V>) {
+    #[cfg(target_os = "macos")]
+    tools.push(json!({"type":"function","function":{
+        "name":"vault_website",
+        "description":"Open a site for requested federated sign-in using the same dedicated Chrome profile across visits. Use only the destination hostname, never a login or callback URL. Omit provider to reuse the saved method unless the user specifies one. Launch is not proof of sign-in. Check the visible site with desktop controls, use the chosen provider only if signed out, and let the user handle secrets and new consent.",
+        "parameters":{"type":"object","properties":{"site":{"type":"string","maxLength":253},"provider":{"enum":["Google","Apple","Microsoft","GitHub"],"type":"string"}},"required":["site"],"additionalProperties":false}
+    }}));
     #[cfg(not(target_os = "macos"))]
     let _ = tools;
     #[cfg(target_os="macos")]
@@ -295,5 +301,30 @@ pub async fn app_store_connect(args: &V) -> Result<String> {
                 "App Store Connect could not confirm the operation. Do not retry automatically."
             ),
         }
+    }
+}
+
+pub async fn website(args: &V) -> Result<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    static OPEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = OPEN.try_lock().context("A website sign-in is being opened")?;
+    let mut child = tokio::process::Command::new(env::current_exe()?.with_file_name("ShunVault"))
+        .arg("website")
+        .env_clear()
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(format!("{args}\n").as_bytes()).await?;
+    let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output()).await??;
+    ensure!(output.status.success(), "Could not open the website with Shun Vault");
+    let response: V = serde_json::from_slice(&output.stdout)?;
+    match text(&response, "result") {
+        "choose_provider" => Ok("No saved method. Ask which sign-in provider to use.".into()),
+        "cancelled" => bail!("Cancelled. Do not retry."),
+        "launched" => Ok(format!("Chrome launched for {}. Preferred sign-in method: {}. Check the visible website before reporting sign-in.", text(&response,"site"), text(&response,"provider"))),
+        _ => bail!("Website sign-in unavailable"),
     }
 }

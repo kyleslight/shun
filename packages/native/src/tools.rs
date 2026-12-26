@@ -396,6 +396,7 @@ pub async fn execute(
     }
     let validated = validate(name, &spec["function"]["parameters"], &input)?;
     let args = &validated;
+    if name == "vault_website" { return vault::website(args).await; }
     if name == "vault_app_store_connect" { return vault::app_store_connect(args).await; }
     if name == "vault_github_account" { return vault::execute().await; }
     if matches!(name, "browser_debug" | "browser_preview_act") {

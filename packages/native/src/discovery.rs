@@ -59,6 +59,7 @@ pub fn visible(s: &State, id: &str, personal: bool) -> V {
                 | "skill_search"
                 | "plugin_tool_search"
                 | "vault_app_store_connect"
+                | "vault_website"
         ) || loaded.contains(name)
     });
     all
