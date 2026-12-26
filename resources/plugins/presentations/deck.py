@@ -4,6 +4,7 @@
 # ///
 """Build editable decks from compact briefs. Input paths are relative to the brief."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -288,6 +289,7 @@ def render(path, directory):
     directory.mkdir(parents=True, exist_ok=False)
     copy = directory / 'slides.pptx'
     shutil.copyfile(path, copy)
+    digest = hashlib.sha256(copy.read_bytes()).hexdigest()
     pdf = copy.with_suffix('.pdf')
     office = shutil.which('soffice') or shutil.which('libreoffice')
     mac = Path('/Applications/LibreOffice.app/Contents/MacOS/soffice')
@@ -345,6 +347,14 @@ def render(path, directory):
                 img.thumbnail((400, 242))
                 sheet.paste(img, (j%4*408+4, j//4*250+4))
         sheet.save(directory / f'overview-{start//12+1}.png')
+    if not issues:
+        cache = path.parent / '.shun-previews'
+        require(not cache.is_symlink(), 'Invalid preview directory')
+        cache.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as staging:
+            target = Path(staging) / (digest + '.pdf')
+            shutil.copyfile(pdf, target)
+            target.replace(cache / target.name)
     print(json.dumps({'preview': str(directory), 'pages': len(files), 'issues': issues}, ensure_ascii=False))
     return int(bool(issues))
 

@@ -15,6 +15,34 @@ pub(super) async fn read(request: &V, chunk: bool) -> Result<V> {
     tokio::task::spawn_blocking(move || transfer(&root, &input, chunk)).await?
 }
 
+fn slide_preview(path: &Path, base: &Path) -> Option<PathBuf> {
+    let cache = path.parent()?.join(".shun-previews");
+    if !cache.is_dir() || cache.is_symlink() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let bytes = file.read(&mut buffer).ok()?;
+        if bytes == 0 {
+            break;
+        }
+        hash.update(&buffer[..bytes]);
+    }
+    let digest: String = hash
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let pdf = cache.join(format!("{digest}.pdf"));
+    if pdf.is_symlink() || !pdf.is_file() || !pdf.canonicalize().ok()?.starts_with(base) {
+        return None;
+    }
+    Some(pdf)
+}
+
 fn transfer(workspace: &str, request: &V, chunk: bool) -> Result<V> {
     let base = Path::new(workspace);
     ensure!(base.is_absolute(), "Task has no workspace");
@@ -58,9 +86,15 @@ fn transfer(workspace: &str, request: &V, chunk: bool) -> Result<V> {
             Some("csv") => "text/csv",
             _ => "application/octet-stream",
         };
-        return Ok(
-            json!({"path":path,"name":name,"version":version,"size":size,"mimeType":mime,"chunkSize":CHUNK}),
-        );
+        let mut result = json!({"path":path,"name":name,"version":version,"size":size,"mimeType":mime,"chunkSize":CHUNK});
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"))
+            && let Some(preview) = slide_preview(&path, &base)
+        {
+            result["slidePreview"] = json!(preview);
+        }
+        return Ok(result);
     }
     ensure!(request["version"] == version, "File changed");
     let offset = request["offset"].as_u64().context("Missing offset")?;
@@ -134,8 +168,28 @@ async fn paired_document_round_trip() -> Result<()> {
         if part["eof"] == true {
             break;
         }
-        ensure!(part["bytes"].as_u64().unwrap_or_default() > 0, "Empty chunk");
+        ensure!(
+            part["bytes"].as_u64().unwrap_or_default() > 0,
+            "Empty chunk"
+        );
     }
     ensure!(bytes == fs::read(path)?, "File mismatch");
+    Ok(())
+}
+
+#[test]
+fn preview_follows_the_exact_deck() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cache = tmp.path().join(".shun-previews");
+    fs::create_dir(&cache)?;
+    let path = tmp.path().join("测试.PPTX");
+    let preview =
+        cache.join("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.pdf");
+    fs::write(&path, b"abc")?;
+    fs::write(&preview, b"%PDF-")?;
+    let info = || transfer(tmp.path().to_str().unwrap(), &json!({"path":path}), false);
+    assert_eq!(info()?["slidePreview"], json!(preview.canonicalize()?));
+    fs::write(&path, b"def")?;
+    assert!(info()?.get("slidePreview").is_none());
     Ok(())
 }
