@@ -1,7 +1,8 @@
 use super::*;
 use std::io::{Read, Seek, SeekFrom};
 
-const CHUNK: usize = 48 * 1024;
+// Base64 file data is encoded again inside the encrypted 900 KiB frame.
+const CHUNK: usize = 320 * 1024;
 
 // Resolve both metadata and chunk reads against the owning task, including
 // results relayed into a different conversation. Never default to the cwd.
@@ -222,34 +223,6 @@ fn serve(base: &str, input: &V, chunk: bool) -> Result<V> {
     Ok(data)
 }
 
-fn slide_preview(path: &Path, base: &Path) -> Option<PathBuf> {
-    let cache = path.parent()?.join(".shun-previews");
-    if !cache.is_dir() || cache.is_symlink() {
-        return None;
-    }
-    let mut file = fs::File::open(path).ok()?;
-    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buffer = [0u8; CHUNK];
-    loop {
-        let bytes = file.read(&mut buffer).ok()?;
-        if bytes == 0 {
-            break;
-        }
-        hash.update(&buffer[..bytes]);
-    }
-    let digest: String = hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let pdf = cache.join(format!("{digest}.pdf"));
-    if pdf.is_symlink() || !pdf.is_file() || !pdf.canonicalize().ok()?.starts_with(base) {
-        return None;
-    }
-    Some(pdf)
-}
-
 fn transfer(workspace: &str, request: &V, chunk: bool) -> Result<V> {
     let base = Path::new(workspace);
     ensure!(base.is_absolute(), "Task has no workspace");
@@ -298,14 +271,7 @@ fn transfer(workspace: &str, request: &V, chunk: bool) -> Result<V> {
             Some("csv") => "text/csv",
             _ => "application/octet-stream",
         };
-        let mut result = json!({"path":path,"name":name,"version":version,"size":size,"mimeType":mime,"chunkSize":CHUNK});
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"))
-            && let Some(preview) = slide_preview(&path, &base)
-        {
-            result["slidePreview"] = json!(preview);
-        }
+        let result = json!({"path":path,"name":name,"version":version,"size":size,"mimeType":mime,"chunkSize":CHUNK});
         return Ok(result);
     }
     ensure!(request["version"] == version, "File changed");
@@ -368,8 +334,18 @@ fn paired_file_chunks_require_same_workspace_and_revision() -> Result<()> {
 #[ignore = "requires a running paired workspace and a local document"]
 async fn paired_document_round_trip() -> Result<()> {
     let path = std::env::var("SHUN_TEST_DOCUMENT")?;
+
     let mut request = json!({"taskId":std::env::var("SHUN_TEST_TASK")?, "path":path});
     let info = read(&request, false).await?;
+    assert!(info.get("slidePreview").is_none());
+    println!(
+        "{} bytes, {} chunks",
+        info["size"],
+        info["size"]
+            .as_u64()
+            .unwrap()
+            .div_ceil(info["chunkSize"].as_u64().unwrap())
+    );
     request["version"] = info["version"].clone();
     request["length"] = info["chunkSize"].clone();
     let mut bytes = vec![];
@@ -390,19 +366,13 @@ async fn paired_document_round_trip() -> Result<()> {
 }
 
 #[test]
-fn preview_follows_the_exact_deck() -> Result<()> {
+fn deck_download_never_offers_a_second_file() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let cache = tmp.path().join(".shun-previews");
-    fs::create_dir(&cache)?;
-    let path = tmp.path().join("测试.PPTX");
-    let preview =
-        cache.join("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.pdf");
+    let path = tmp.path().join("测试.pptx");
     fs::write(&path, b"abc")?;
-    fs::write(&preview, b"%PDF-")?;
-    let info = || transfer(tmp.path().to_str().unwrap(), &json!({"path":path}), false);
-    assert_eq!(info()?["slidePreview"], json!(preview.canonicalize()?));
-    fs::write(&path, b"def")?;
-    assert!(info()?.get("slidePreview").is_none());
+    let info = transfer(tmp.path().to_str().unwrap(), &json!({"path":path}), false)?;
+    assert_eq!(info["name"], "测试.pptx");
+    assert!(info.get("slidePreview").is_none());
     Ok(())
 }
 
