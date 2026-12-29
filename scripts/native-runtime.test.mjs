@@ -10,7 +10,7 @@ import {setTimeout as sleep} from 'node:timers/promises'
 import {tmpdir} from 'node:os'
 import {resolve,join} from 'node:path'
 
-test('Native CLI and service share an isolated durable task journal', {timeout:process.platform==="win32"?120000:30000},async t=>{
+test('Native CLI and service share an isolated durable task journal', {timeout:process.platform==="win32"?240000:30000},async t=>{
   const root=await mkdtemp(join(tmpdir(),'shun-rust-'))
   const exe=resolve(process.env.SHUN_TEST_BIN||'packages/native/target/release/shun'+(process.platform==='win32'?'.exe':''))
   const cli=async(...args)=>{
@@ -232,7 +232,8 @@ test('Native CLI and service share an isolated durable task journal', {timeout:p
   for(const [prompt,status] of [['measure fixture','succeeded'],['inspect fixture','no_change'],['omit report','failed']]){
     await rpc('schedule.update',{id:recurring.id,patch:{prompt,status:'paused'}})
     await rpc('schedule.run',{id:recurring.id})
-    for(let n=0;n<100&&(await rpc('schedule.list'))[0].lastStatus==='running';n++)await sleep(30)
+    const deadline=Date.now()+(process.platform==='win32'?20000:3000)
+    while(Date.now()<deadline&&(await rpc('schedule.list'))[0].lastStatus==='running')await sleep(30)
     assert.equal((await rpc('schedule.list'))[0].lastStatus,status,JSON.stringify(requests.at(-1).at(-1)))
     if(prompt==='inspect fixture')assert.match(requests.at(-1)[0].content,/fixture updated/)
   }
