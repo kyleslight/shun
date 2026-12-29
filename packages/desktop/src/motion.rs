@@ -178,7 +178,7 @@ struct Sweep {
     epoch: Instant,
 }
 impl Sweep {
-    fn decode(data: &[u8]) -> Self {
+    fn decode(data: &[u8], light: bool) -> Self {
         let mut duration = 0;
         let frames = WebPDecoder::new(Cursor::new(data))
             .unwrap()
@@ -187,7 +187,18 @@ impl Sweep {
                 let frame = frame.unwrap();
                 let (n, d) = frame.delay().numer_denom_ms();
                 duration += u64::from((n / d).max(1));
-                (duration, frame.into_buffer())
+                let mut image = frame.into_buffer();
+                if light {
+                    // The sweep samples only the middle row. Shift the entire
+                    // gradient darker without flattening its moving peak.
+                    let y = image.height() / 2;
+                    for pixel in image.rows_mut().nth(y as usize).unwrap() {
+                        for channel in &mut pixel.0[..3] {
+                            *channel = channel.saturating_sub(30);
+                        }
+                    }
+                }
+                (duration, image)
             })
             .collect();
         Self {
@@ -238,22 +249,22 @@ impl Sweep {
 }
 fn sweep(thinking: bool, light: bool) -> &'static Sweep {
     macro_rules! asset {
-        ($file:literal) => {{
+        ($file:literal, $light:literal) => {{
             static DATA: LazyLock<Sweep> = LazyLock::new(|| {
                 Sweep::decode(include_bytes!(concat!(
                     "../../../src/renderer/src/assets/",
                     $file,
                     ".webp"
-                )))
+                )), $light)
             });
             &*DATA
         }};
     }
     match (thinking, light) {
-        (true, false) => asset!("thinking-shimmer-dark"),
-        (true, true) => asset!("thinking-shimmer-light"),
-        (false, false) => asset!("status-shimmer-dark"),
-        (false, true) => asset!("status-shimmer-light"),
+        (true, false) => asset!("thinking-shimmer-dark", false),
+        (true, true) => asset!("thinking-shimmer-light", true),
+        (false, false) => asset!("status-shimmer-dark", false),
+        (false, true) => asset!("status-shimmer-light", true),
     }
 }
 
@@ -295,9 +306,16 @@ pub fn swipe(label: String, thinking: bool) -> Div {
                     let left = (f32::from(bounds.origin.x) * scale).round();
                     let right = (f32::from(bounds.right()) * scale).round();
                     let strips = anim.strips(elapsed, (right - left) as u32);
-                    let line = w
-                        .text_system()
-                        .shape_line(text.clone(), px(12.5), &[run], None);
+                    let runs = [run];
+                    let system = w.text_system();
+                    let mut line = system.shape_line(text.clone(), px(12.5), &runs, None);
+                    if line.width > bounds.size.width {
+                        let mut wrapper = system.line_wrapper(runs[0].font.clone(), px(12.5));
+                        let (short, spans) = wrapper.truncate_line(
+                            text.clone(), bounds.size.width, "…", &runs, TruncateFrom::End,
+                        );
+                        line = system.shape_line(short, px(12.5), &spans, None);
+                    }
                     let baseline = bounds.origin
                         + point(px(0.), (px(height) + line.ascent - line.descent) / 2.);
                     for run in &line.runs {
@@ -358,6 +376,15 @@ fn status_frames_change_and_loop() {
             let anim = sweep(thinking, light);
             let frame = anim.strips(anim.duration as f64 / 2., 100);
             assert!(frame.len() > 16);
+            if light {
+                for (end, _) in &anim.frames {
+                    let strips = anim.strips(*end as f64, 256);
+                    assert!(strips.iter().all(|(_, _, c)| c.l <= 0.40 && c.a == 1.));
+                }
+                let darkest = frame.iter().map(|(_, _, c)| c.l).fold(1., f32::min);
+                let palest = frame.iter().map(|(_, _, c)| c.l).fold(0., f32::max);
+                assert!(palest - darkest > 0.30);
+            }
             assert_eq!(frame.first().unwrap().0, 0);
             assert_eq!(frame.last().unwrap().1, 100);
             assert!(frame.windows(2).all(|w| w[0].1 == w[1].0));

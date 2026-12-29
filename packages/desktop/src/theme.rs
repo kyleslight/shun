@@ -50,6 +50,7 @@ pub fn color(dark: u32) -> Rgba {
     }
     if dark == 0x92b2ee {
         let a = rgb(accent());
+        if light() { return tinted(rgb(0x102744), 0.45); }
         let b = color(0xeeeeee);
         return Rgba {
             r: a.r * 0.82 + b.r * 0.18,
@@ -79,6 +80,9 @@ pub fn color(dark: u32) -> Rgba {
         0x929292 | 0x999999 | 0x858585 => 0x6e6e6e,
         0xababab | 0xbbbbbb | 0xcbcbcb => 0x424242,
         0xc9c9c9 => 0x3f3f3f,
+        0xaaaaaa => 0x505050,
+        0xcccccc | 0xd0d0d0 => 0x404040,
+        0xd5d5d5 => 0x283750,
         0xd7d7d7 => 0x373737,
         0xe6e6e6 | 0xe8e8e8 | 0xececec | 0xededed | 0xeeeeee | 0xefefef => 0x242424,
         0xe58085 => 0xb45d65,
@@ -328,4 +332,14 @@ pub fn label(text: &str) -> &str {
 
 pub fn chinese() -> bool {
     CHINESE.get()
+}
+
+pub fn mono() -> &'static str {
+    if cfg!(windows) {
+        "Consolas"
+    } else if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "monospace"
+    }
 }

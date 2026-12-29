@@ -229,8 +229,12 @@ impl Desktop {
         let focus = t.focus.clone();
         let tx = t.tx.clone();
         let scroll = tx.clone();
-        let mut screen=div().id("console").relative().flex_1().min_h_0().overflow_hidden().text_size(px(12.5)).line_height(px(16.)).font_family("Menlo")
-            .track_focus(&focus).on_mouse_down(MouseButton::Left,move|_,w,cx|focus.focus(w,cx))
+        let mut screen=div().id("console").relative().flex_1().min_h_0().overflow_hidden().text_size(px(12.5)).line_height(px(16.)).font_family(crate::theme::mono())
+            .track_focus(&focus).on_mouse_down(MouseButton::Left,move|_,w,cx|{
+                focus.focus(w,cx);
+                #[cfg(windows)]
+                crate::windows_input::show_keyboard(w);
+            })
             .on_scroll(move|e,_,cx|{
                 let delta=f32::from(e.delta.pixel_delta(px(16.)).y);
                 if delta!=0.{let _=scroll.send(json!({"op":"scroll","lines": -delta.signum()*((delta/16.).abs().round().max(1.))}));}

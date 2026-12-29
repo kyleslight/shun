@@ -298,7 +298,7 @@ impl Desktop {
                                     .when(item.skill.is_none(), |d| {
                                         d.child(
                                             div()
-                                                .font_family("Menlo")
+                                                .font_family(crate::theme::mono())
                                                 .text_size(px(11.))
                                                 .text_color(theme::color(0x929292))
                                                 .child(format!("/{}", item.command)),

@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod editor;
+#[cfg(windows)]
+mod windows_input;
 mod host;
 #[cfg(target_os = "macos")]
 mod plugin_host;
@@ -68,6 +70,7 @@ struct Desktop {
     panels: panels::PanelState,
     mark: Arc<Image>,
     mark_accent: u32,
+    mark_light: bool,
     open_tools: HashMap<(String, String), Value>,
     expanded: HashSet<(usize, usize)>,
     selection: transcript::Selection,
@@ -154,6 +157,7 @@ impl Desktop {
             },
             mark: chrome::assistant_mark(),
             mark_accent: theme::accent(),
+            mark_light: theme::light(),
             open_tools: Default::default(),
             expanded: Default::default(),
             selection: Default::default(),
@@ -1165,9 +1169,10 @@ impl Render for Desktop {
         if previous_light != theme::light() {
             self.shortcut = preferences::Shortcut::update(preferences::CaptureAction::Poll);
         }
-        if self.mark_accent != theme::accent() {
+        if self.mark_light != theme::light() || self.mark_accent != theme::accent() {
             self.mark = chrome::assistant_mark();
             self.mark_accent = theme::accent();
+            self.mark_light = theme::light();
         }
         #[cfg(target_os = "macos")]
         let plugin_width = self.mount_plugin(w,cx);
@@ -1210,25 +1215,28 @@ impl Render for Desktop {
             .overflow_hidden();
         if self.selected.is_empty() || (personal && self.turns.is_empty()) {
             feed = feed.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(22.))
-                    .when(!personal, |d| d.child(img(self.logo.clone()).size(px(56.))))
-                    .child(
-                        div()
-                            .font_family("Shun Serif 520")
-                            .text_size(px(38.))
-                            .line_height(px(41.))
-                            .child(if personal {
-                                theme::label("What's on your mind?")
-                            } else {
-                                theme::label("What should we build?")
-                            }),
-                    ),
+                div().id("home-scroll").size_full().overflow_y_scroll().child(
+                    div()
+                        .min_h_full()
+                        .py(px(12.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(22.))
+                        .when(!personal, |d| d.child(img(self.logo.clone()).size(px(56.))))
+                        .child(
+                            div()
+                                .font_family("Shun Serif 520")
+                                .text_size(px(38.))
+                                .line_height(px(41.))
+                                .child(if personal {
+                                    theme::label("What's on your mind?")
+                                } else {
+                                    theme::label("What should we build?")
+                                }),
+                        ),
+                ),
             );
         } else {
             let view = cx.entity();
@@ -1337,6 +1345,10 @@ impl Render for Desktop {
             .flex()
             .bg(crate::theme::color(0x141414))
             .text_color(crate::theme::color(0xe8e8e8))
+            .when(cfg!(windows), |d| d.font(Font {
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Microsoft YaHei UI".into(), "Microsoft YaHei".into()])),
+                ..font("Segoe UI")
+            }))
             .text_size(px(14.))
             .line_height(px(21.))
             .on_action(cx.listener(|s, _: &OpenSettings, w, cx| s.show_page("settings", w, cx)))
@@ -1455,12 +1467,14 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Shun".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(16.), px(17.))),
+                    appears_transparent: !cfg!(windows),
+                    traffic_light_position: cfg!(target_os = "macos").then_some(point(px(16.), px(17.))),
                 }),
                 ..Default::default()
             },
             move |w, cx| {
+                #[cfg(windows)]
+                windows_input::install(w);
                 let view = cx.new(|cx| Desktop::new(w, cx));
                 #[cfg(feature = "visual-check")]
                 if std::env::args().any(|a| a == "--composer-check") {

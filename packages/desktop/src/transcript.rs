@@ -326,13 +326,13 @@ impl Message<'_> {
                 pads.push(text.len());
                 text.push_str(PAD);
                 // Font overrides apply to whole runs, including both display-only pads.
-                let mono = if cfg!(windows) { "Consolas" } else if cfg!(target_os="macos") { "Menlo" } else { "monospace" };
+                let mono = theme::mono();
                 fonts.push((offset..text.len(), mono.into()));
-                if !self.chat { chips.push(offset..text.len()); }
+                chips.push(offset..text.len());
             }
             let mut style = HighlightStyle::default();
             if code {
-                style.font_weight = Some(FontWeight(500.));
+                style.font_weight = Some(FontWeight::NORMAL);
                 style.color = Some(theme::color(0xd5d5d5).into());
             }
             if span["strong"] == true {
@@ -778,13 +778,7 @@ impl Message<'_> {
                                                 .overflow_y_scroll()
                                                 .px(px(11.))
                                                 .py(px(8.))
-                                                .font_family(if cfg!(windows) {
-                                                    "Consolas"
-                                                } else if cfg!(target_os = "macos") {
-                                                    "Menlo"
-                                                } else {
-                                                    "monospace"
-                                                })
+                                                .font_family(theme::mono())
                                                 .text_size(px(10.5))
                                                 .line_height(px(16.3))
                                                 .text_color(theme::color(0xcbcbcb))
@@ -955,7 +949,7 @@ impl Message<'_> {
                                         }),
                                 ),
                         )
-                        .child(div().font_family("Menlo").text_size(px(13.)).child(content))
+                        .child(div().font_family(crate::theme::mono()).text_size(px(13.)).child(content))
                 }
                 _ => div().child(self.inline(&b["spans"])),
             };
@@ -1217,18 +1211,23 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
             if !chinese || target.is_ascii() { label.push(' '); }
             label.push_str(&target);
         }
-        let show_status = waiting || !label.is_empty();
-        let status = div().flex().max_w_full().items_center().h(px(37.)).gap(px(9.))
-            .text_size(px(13.)).text_color(theme::color(0xd0d0d0))
-            .when_else(label.is_empty(), |d| d.child(chat_bubble(false).max_w(px(53.)).w(px(53.)).flex_none().flex().items_center().justify_center().child(motion::typing())), |d| {
-                d.child(img(state.mark.clone()).size(px(22.)).flex_none())
-                    .child(div().flex().min_w_0().items_center().gap(px(8.))
-                    .child(div().min_w_0().truncate().child(label))
-                    .when(!count.is_empty(), |d| d.child(div().flex_none().text_size(px(12.)).child(count)))
-                    .with_animation(("chat-progress",index), Animation::new(Duration::from_millis(2600)).repeat(),
-                        |line, t| line.opacity(0.86 + 0.14 * (t * std::f32::consts::TAU).cos())))
-            });
-        if show_status { body = body.child(status); }
+        let status = div().flex().max_w_full().items_center().h(px(37.)).gap(px(9.));
+        if !label.is_empty() {
+            body = body.child(
+                status
+                    .child(img(state.mark.clone()).size(px(22.)).flex_none())
+                    .child(motion::swipe(label, true))
+                    .when(!count.is_empty(), |d| {
+                        d.child(div().flex_none().text_size(px(12.))
+                            .text_color(theme::color(0xd0d0d0)).child(count))
+                    }),
+            );
+        } else if waiting {
+            body = body.child(status.child(
+                chat_bubble(false).max_w(px(53.)).w(px(53.)).flex_none()
+                    .flex().items_center().justify_center().child(motion::typing()),
+            ));
+        }
     } else if waiting {
         let phase = field(turn, "phase");
         let label = match phase.as_str() {
@@ -1440,16 +1439,17 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
         let owner = msg.view.clone();
         let target = id.to_string();
         let label = theme::tr("View task", "查看任务");
-        let title = if targets.len() == 1 { label.to_owned() } else {
+        let title = {
             state.tasks.iter().find(|t| t["id"] == *id)
-                .and_then(|t| t["title"].as_str()).map(str::to_owned)
-                .unwrap_or_else(|| format!("{label} {}", n + 1))
+                .and_then(|t| t["title"].as_str()).filter(|s| !s.trim().is_empty()).map(str::to_owned)
+                .unwrap_or_else(|| if targets.len() == 1 { label.to_owned() } else { format!("{label} {}", n + 1) })
         };
         let button = row(("task-card", n));
         #[cfg(feature = "visual-check")]
         let button = button.child(visual::measure(&visual::CARD));
         body = body.child(div().flex().child(
-            button.max_w_full().h(px(30.)).px(px(8.)).rounded(px(10.))
+            button.max_w_full().h(px(36.)).px(px(10.)).rounded(px(10.))
+                .bg(theme::color(0x292929)).border_1().border_color(theme::color(0x363636))
                 .text_size(px(12.)).text_color(theme::color(0xaaaaaa))
                 .child(icon!("message-circle", 14.))
                 .child(div().min_w_0().truncate().child(title))

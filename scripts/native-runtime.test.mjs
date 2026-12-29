@@ -36,7 +36,13 @@ test('Native CLI and service share an isolated durable task journal', {timeout:p
   const server=createServer(async(req,res)=>{
     let data=''
     req.setEncoding('utf8')
-    for await(const part of req)data+=part
+    // A stop or interrupt can cancel the upload before the fixture has its body.
+    try {
+      for await(const part of req)data+=part
+    } catch (error) {
+      if (req.aborted && error.code === 'ECONNRESET') return
+      throw error
+    }
     const {messages}=JSON.parse(data)
     for (const m of messages) if (m.role==='user' && m.content?.[0]?.type==='text' && m.content.length===1) {
       assert.equal(typeof m.content[0].text,'string')

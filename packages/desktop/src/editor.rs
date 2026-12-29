@@ -351,6 +351,12 @@ impl TextInput {
     ) {
         self.is_selecting = true;
         self.focus_handle.focus(window, cx);
+        #[cfg(windows)]
+        {
+            crate::windows_input::show_keyboard(window);
+            cx.stop_propagation();
+        }
+        #[cfg(not(windows))]
         window.request_virtual_keyboard();
 
         let ix = self.index_for_mouse_position(event.position);

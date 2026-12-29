@@ -87,7 +87,8 @@ impl State {
                 config[k] = v.clone()
             }
         }
-        let config = optional(home().join("settings.json"), config)?;
+        let mut config = optional(home().join("settings.json"), config)?;
+        deployment::restore(&mut config);
         let mut tasks = HashMap::new();
         let mut histories = HashMap::new();
         if let Some(rows) = old["tasks"].as_array_mut() {

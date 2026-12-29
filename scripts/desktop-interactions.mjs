@@ -72,6 +72,7 @@ const fixture = {
   async call(method,input){
     if(retry && method==='model.select')return {}
     if(retry && method==='task.send'){sent.push(input);return {runId:'new'}}
+    if(motion && chat && method==='preferences.read')return {theme:'light', language:'zh-CN'}
     if(method==='hello') return {protocol:HOST_PROTOCOL}
     if(method==='provider.catalog')return {providers:[{id:'deepseek',topLevel:true,name:'DeepSeek',endpoint:'https://example.com',models:[{id:'current'}]}]}
     if(method==='configuration') return {providerId:'a',model:'current',providers:[{id:'a',name:'DeepSeek',endpoint:'http://localhost:8080',models:[{id:'current',contextWindow:1048576}]}]}
@@ -120,7 +121,7 @@ const desktop = await startHostServer(join(home,'desktop-capabilities'),{
     throw Error('Unexpected action')
   }
 })
-const child = spawn(`packages/desktop/target/${release?'release':'debug'}/shun-desktop`,['--probe','--exercise','--fixture','--open=conversation',...(motion?['--motion']:[]),...(retry?['--retry-check']:[]),...(idle?['--idle-check']:chat?['--chat-check']:[])],{
+const child = spawn(`packages/desktop/target/${release?'release':'debug'}/shun-desktop`,['--probe','--exercise','--fixture','--open=conversation',...(motion?['--motion']:[]),...(retry?['--retry-check']:[]),...(idle?['--idle-check']:chat&&!motion?['--chat-check']:[])],{
   env:{...process.env,SHUN_TEST_TRANSPORT:'1',SHUN_HOME:home,HOME:home,SHELL:"/bin/sh",SHUN_USER_DATA:home,SHUN_FRAME:join(home,'probe.png')},stdio:['ignore','pipe','inherit'],
 })
 const timeout=setTimeout(()=>child.kill(),80000)
@@ -135,7 +136,7 @@ try {
   if(idle){
     assert.ok(events.has('check memory idle true'),[...events].join('\n'))
     console.log('Idle reply painted without pointer input')
-  }else if(chat){
+  }else if(chat&&!motion){
     assert.ok(events.has('check memory chat true'),[...events].join('\n'))
     console.log('Personal chat and context menu passed')
   }else if(retry){

@@ -205,7 +205,7 @@ fn markdown(s: &str) -> Vec<V> {
                         V::Null
                     }
                     Tag::Link { dest_url, .. } => {
-                        if ["https://", "http://", "shun://task/"]
+                        if dest_url.strip_prefix("shun://task/").is_some_and(safe) || ["https://", "http://"]
                             .iter()
                             .any(|a| dest_url.starts_with(a))
                         {
@@ -1136,17 +1136,15 @@ pub fn desktop_message(t: &V, id: &str, active: &V, personal: bool) -> V {
         blocks.retain(|b| b["spans"].as_array().is_none_or(|a| !a.is_empty()));
     }
     if personal
-        && !live
-        && cards.is_empty()
+        && (!live || typing)
         && t["role"] == "assistant"
         && t["error"] != true
         && update["taskId"].is_null()
     {
-        let receipt = rows(&t["timeline"])
-            .rev()
+        let receipts = rows(&t["timeline"])
             .map(|e| &e["tool"])
-            .chain(rows(&t["tools"]).rev())
-            .find_map(|tool| {
+            .chain(rows(&t["tools"]))
+            .filter_map(|tool| {
                 if tool["state"] != "done"
                     || !matches!(
                         text(tool, "name"),
@@ -1160,7 +1158,11 @@ pub fn desktop_message(t: &V, id: &str, active: &V, personal: bool) -> V {
                 (safe(target) && target != id && result["url"] == format!("shun://task/{target}"))
                     .then(|| target.to_owned())
             });
-        cards.extend(receipt);
+        for target in receipts {
+            if !cards.contains(&target) {
+                cards.push(target);
+            }
+        }
     }
     let tail = rows(&t["timeline"])
         .next_back()
@@ -1346,57 +1348,49 @@ fn extract_tasks(block: &mut V, cards: &mut Vec<String>) {
     let Some(spans) = block.get_mut("spans").and_then(V::as_array_mut) else {
         return;
     };
-    spans.retain_mut(|span| {
-        let mut value = text(span, "text").to_owned();
+    let mut remember = |id: &str| {
+        if !cards.iter().any(|v| v == id) {
+            cards.push(id.to_owned());
+        }
+    };
+    for mut span in std::mem::take(spans) {
+        let value = text(&span, "text");
         if let Some(url) = span["href"].as_str() {
-            let Some(id) = url.strip_prefix(PREFIX).filter(|id| safe(id)) else {
-                return true;
-            };
-            if !cards.iter().any(|v| v == id) {
-                cards.push(id.to_owned());
+            if let Some(id) = url.strip_prefix(PREFIX).filter(|id| safe(id)) {
+                remember(id);
+                if value == url {
+                    span["text"] = json!("↗");
+                }
             }
-            if value == url {
-                return false;
-            }
-            return true;
+            spans.push(span);
+            continue;
         }
         let mut start = 0;
-        while let Some(pos) = value[start..].find(PREFIX) {
-            let left = start + pos;
+        for (left, _) in value.match_indices(PREFIX) {
             let tail = &value[left + PREFIX.len()..];
-            let len = tail
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || b"-_".contains(b))
-                .count();
+            let len = tail.bytes().take_while(|b| b.is_ascii_alphanumeric() || b"-_".contains(b)).count();
             let id = &tail[..len];
             let right = left + PREFIX.len() + len;
-            if !safe(id)
-                || tail[len..].starts_with(['/', '?', '#'])
-                || (span["code"] == true && (left != 0 || right != value.len()))
-            {
-                start = right;
+            if !safe(id) || tail[len..].starts_with(['/', '?', '#'])
+                || (span["code"] == true && (left != 0 || right != value.len())) {
                 continue;
             }
-            if !cards.iter().any(|v| v == id) {
-                cards.push(id.to_owned());
+            remember(id);
+            if start < left {
+                let mut before = span.clone();
+                before["text"] = json!(&value[start..left]);
+                spans.push(before);
             }
-            let before = &value[..left];
-            let after = &value[right..];
-            let pair = [("(", ")"), ("（", "）"), ("<", ">")]
-                .into_iter()
-                .find(|(a, b)| before.ends_with(a) && after.starts_with(b));
-            let (a, b) = pair.unwrap_or(("", ""));
-            start = left - a.len();
-            value.replace_range(start..right + b.len(), "");
+            spans.push(json!({"text":"↗","href":&value[left..right]}));
+            start = right;
         }
-        if start > 0 || value.len() != text(span, "text").len() {
-            if value.trim().is_empty() {
-                return false;
-            }
-            span["text"] = json!(value);
+        if start == 0 {
+            spans.push(span);
+        } else if start < value.len() {
+            span["text"] = json!(&value[start..]);
+            spans.push(span);
         }
-        true
-    });
+    }
 }
 
 #[test]
@@ -1404,7 +1398,8 @@ fn task_cards_in_history() {
     let turn = json!({"role":"assistant","content":"已交给任务（shun://task/abc-123）：处理。 shun://task/abc-123\n\n[打开](shun://task/other)\n\n```\nshun://task/sample\n```"});
     let view = message(&turn, "here", &V::Null);
     assert_eq!(view["taskCards"], json!(["abc-123", "other"]));
-    assert_eq!(view["blocks"][0]["spans"][0]["text"], "已交给任务：处理。 ");
+    assert_eq!(view["blocks"][0]["spans"][1]["href"], "shun://task/abc-123");
+    assert_eq!(view["blocks"][1]["spans"][0]["text"], "打开");
     assert_eq!(view["content"], turn["content"]);
 }
 
@@ -1442,6 +1437,9 @@ fn personal_handoff_links_a_successful_receipt_once() {
     t["content"] = json!("已转交");
     t["tools"][0]["state"] = json!("error");
     assert_eq!(cards(&t), json!([]));
+    t["tools"][0]["state"] = json!("done");
+    t["content"] = json!("另一个任务 shun://task/project-2");
+    assert_eq!(cards(&t), json!(["project-2", "project-1"]));
 }
 
 #[test]

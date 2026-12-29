@@ -6,6 +6,7 @@ use std::os::unix::{
     process::CommandExt,
 };
 use transport::{Client, Server, dial};
+mod deployment;
 mod encoding;
 mod provider;
 mod preview;
@@ -124,6 +125,9 @@ async fn call(method: &str, input: V) -> Result<V> {
 type Shared = Arc<Mutex<State>>;
 async fn dispatch(db: Shared, method: &str, mut input: V) -> Result<V> {
     let id = text(&input, "taskId").to_owned();
+    if matches!(method, "configuration" | "model.select") {
+        deployment::refresh(&db, false).await;
+    }
     match method {
         "hello" => Ok(
             json!({"protocol":2,"pid":std::process::id(),"version":env!("SHUN_BUNDLE_VERSION"),"engine":"rust"}),

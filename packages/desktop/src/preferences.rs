@@ -383,7 +383,17 @@ fn setting_line(title: &'static str) -> Div {
         )
 }
 fn entry(input: Entity<TextInput>) -> Div {
-    div()
+    let field = div();
+    #[cfg(windows)]
+    let field = {
+        let editor = input.clone();
+        field.cursor_text().on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            editor.focus_handle(cx).focus(w, cx);
+            crate::windows_input::show_keyboard(w);
+            cx.stop_propagation();
+        })
+    };
+    field
         .flex_1()
         .min_w_0()
         .h(px(35.))
@@ -1274,7 +1284,7 @@ impl Desktop {
                                     .child(
                                         caption(field(c, "address"))
                                             .truncate()
-                                            .font_family("Menlo")
+                                            .font_family(crate::theme::mono())
                                             .text_size(px(9.)),
                                     ),
                             )

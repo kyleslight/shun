@@ -87,6 +87,20 @@ pub async fn probe(db: Shared, method: &str, i: V) -> Result<V> {
         .as_array()
         .or_else(|| v.as_array())
         .context("Invalid model list")?;
+    deployment::refresh(&db, true).await;
+    let mut state = db.lock().unwrap();
+    let mut config = state.config.clone();
+    let connection = config["providers"].as_array_mut()
+        .and_then(|ps| ps.iter_mut().find(|row| row["id"] == p["id"] && row["endpoint"] == p["endpoint"]))
+        .context("Connection changed")?;
+    for m in models {
+        if let Some(id) = m.as_str().or_else(|| m["id"].as_str()).filter(|id| !id.is_empty()) {
+            deployment::register(connection, id, m);
+        }
+    }
+    deployment::sync(&mut config);
+    save(home().join("settings.json"), &config)?;
+    state.config = config;
     Ok(V::Array(
         models
             .iter()
@@ -220,6 +234,7 @@ pub fn request(s: &mut State, m: &str, i: &mut V) -> Result<V> {
                 .and_then(|p| p["models"].as_array_mut())
                 .and_then(|ms| ms.iter_mut().find(|m| m["id"] == i["id"]))
                 .context("Unknown deployment")?;
+            model["automaticLimits"] = json!(false);
             model["contextWindow"] = i["contextWindow"].clone();
             model["maxOutputTokens"] = i["maxOutputTokens"].clone();
             if c["providerId"] == i["providerId"] && c["model"] == i["id"] {
@@ -245,7 +260,8 @@ pub fn request(s: &mut State, m: &str, i: &mut V) -> Result<V> {
                 "Choose a provider and model"
             );
             c["providerId"] = i["providerId"].clone();
-            c["model"] = i["model"].clone()
+            c["model"] = i["model"].clone();
+            deployment::sync(&mut c)
         }
         "skill.toggle" => {
             if !c["skills"].is_array() {

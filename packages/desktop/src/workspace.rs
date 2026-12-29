@@ -229,7 +229,7 @@ impl Desktop {
                 )
                 .child(
                     div()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::mono())
                         .text_size(px(11.))
                         .line_height(px(17.))
                         .child(self.ui.data.as_str().unwrap_or_default().to_owned()),

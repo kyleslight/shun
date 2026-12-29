@@ -68,7 +68,11 @@ pub(super) fn resize_handle(id: &'static str, t: f32) -> Stateful<Div> {
 }
 
 pub(super) fn assistant_mark() -> Arc<Image> {
-    let c = theme::tinted(rgb(0xffffff), 0.23);
+    let c = if theme::light() {
+        theme::tinted(rgb(0x8296b8), 0.35)
+    } else {
+        theme::tinted(rgb(0xffffff), 0.23)
+    };
     let [r, g, b] = [c.r, c.g, c.b].map(|v| (v * 255.).round() as u8);
     let svg = include_str!("../icons/assistant.svg")
         .replace("currentColor", &format!("#{r:02x}{g:02x}{b:02x}"));
@@ -621,10 +625,10 @@ impl Desktop {
             .when(self.personal(), |d| d.child(motion::header_fade()))
             .child(dragbar().absolute().inset_0())
             .when(!self.sidebar, |d| {
-                d.pl(px(if w.is_fullscreen() { 60. } else { 130. })).child(
+                d.pl(px(if !cfg!(target_os = "macos") || w.is_fullscreen() { 60. } else { 130. })).child(
                     div()
                         .absolute()
-                        .left(px(if w.is_fullscreen() { 19. } else { 84. }))
+                        .left(px(if !cfg!(target_os = "macos") || w.is_fullscreen() { 19. } else { 84. }))
                         .top(px(10.))
                         .child(self.toggle(cx)),
                 )
@@ -756,7 +760,7 @@ impl Desktop {
                 dragbar()
                     .flex()
                     .items_center()
-                    .pl(px(if w.is_fullscreen() { 7. } else { 72. }))
+                    .pl(px(if !cfg!(target_os = "macos") || w.is_fullscreen() { 7. } else { 72. }))
                     .child(self.toggle(cx)),
             )
             .child(
@@ -788,14 +792,15 @@ impl Desktop {
                             .child(
                                 div()
                                     .ml_auto()
-                                    .w(px(25.))
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_right()
                                     .text_size(px(11.))
                                     .text_color(crate::theme::color(0x737373))
                                     .child(if cfg!(target_os = "macos") {
                                         "⌘N"
                                     } else {
-                                        "Ctrl N"
+                                        "Ctrl+N"
                                     }),
                             )
                             .on_click(cx.listener(|s, _, w, cx| s.select(String::new(), w, cx))),
@@ -807,12 +812,14 @@ impl Desktop {
                             .child(
                                 div()
                                     .ml_auto()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_size(px(11.))
                                     .text_color(theme::color(0x737373))
                                     .child(if cfg!(target_os = "macos") {
                                         "⌘K"
                                     } else {
-                                        "Ctrl K"
+                                        "Ctrl+K"
                                     }),
                             )
                             .on_click(cx.listener(|s, _, w, cx| s.search(w, cx))),
@@ -1207,7 +1214,11 @@ impl Desktop {
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|s, _, w, cx| s.drafts[&s.selected].focus_handle(cx).focus(w, cx)),
+                cx.listener(|s, _, w, cx| {
+                    s.drafts[&s.selected].focus_handle(cx).focus(w, cx);
+                    #[cfg(windows)]
+                    crate::windows_input::show_keyboard(w);
+                }),
             )
             .child(input);
         let mut bar = div()
@@ -1279,7 +1290,7 @@ impl Desktop {
                     .child(ring(percent))
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono())
                             .text_size(px(10.))
                             .text_color(crate::theme::color(0x8e8e8e))
                             .child(format!("{} / {}", field(m, "used"), field(m, "budget"))),
@@ -1489,7 +1500,7 @@ impl Desktop {
                                     .rounded(px(5.))
                                     .text_color(crate::theme::color(0x6d6d6d))
                                     .bg(crate::theme::color(0x212121))
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::mono())
                                     .text_size(px(9.))
                                     .line_height(px(9.))
                                     .child("ESC"),
@@ -1603,7 +1614,8 @@ impl Desktop {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .p(px(7.))
+                        .h(px(32.))
+                        .px(px(7.))
                         .child(icon!("search", 14.))
                         .child(div().flex_1().child(self.project_filter.clone())),
                 );
@@ -1637,6 +1649,8 @@ impl Desktop {
                     }
                     list = list.child(
                         row(("project", i))
+                            .px(px(7.))
+                            .gap(px(8.))
                             .h(px(32.))
                             .text_size(px(12.))
                             .child(icon!("folder-open", 14.))
@@ -2040,7 +2054,7 @@ impl Desktop {
                         .child("‹  Environment")
                         .on_click(cx.listener(|s, _, _, cx| s.panel("background", cx))),
                 );
-                list = list.font_family("Menlo").text_size(px(12.));
+                list = list.font_family(crate::theme::mono()).text_size(px(12.));
                 for chunk in self.ui.data["output"].as_array().into_iter().flatten() {
                     list = list.child(field(chunk, "text"))
                 }

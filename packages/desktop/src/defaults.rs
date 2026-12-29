@@ -162,7 +162,7 @@ impl Desktop {
             .child(row("manage").h(px(28.)).text_size(px(10.5)).child(tr("Manage providers","管理服务商")).on_click(cx.listener(|s,_,_,cx|{s.prefs.page="providers";s.prefs.dropdown="";cx.notify()}))))
             .child(div().flex().gap(px(12.)).mt(px(16.)).child(self.selector("provider-choice",tr("Provider","服务商"),field(active,"name"),choices,cx))
                 .child(self.selector("model-choice",tr("Model","模型"),name(current),deployments,cx)))
-            .child(div().mt(px(9.)).truncate().font_family("Menlo").text_size(px(9.5)).text_color(color(0x6d6d6d)).child(field(active,"address")));
+            .child(div().mt(px(9.)).truncate().font_family(crate::theme::mono()).text_size(px(9.5)).text_color(color(0x6d6d6d)).child(field(active,"address")));
         let temp = self.prefs.values["temperature"].as_f64().unwrap_or(1.);
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let measured = bounds.clone();

@@ -1307,7 +1307,7 @@ impl Workbench {
                     .flex_none()
                     .min_w(relative(1.))
                     .bg(color(bg))
-                    .font_family("Menlo")
+                    .font_family(crate::theme::mono())
                     .whitespace_nowrap()
                     .child(
                         div()
