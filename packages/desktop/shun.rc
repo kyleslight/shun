@@ -1,0 +1,2 @@
+// The Windows window class loads icon group 1 from the application module.
+1 ICON "app-icon.ico"

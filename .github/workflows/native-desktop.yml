@@ -33,6 +33,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libxcb1-dev libxcb-xkb-dev libxcb-xinput-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shape0-dev libx11-xcb-dev libxi-dev libvulkan-dev libasound2-dev libssl-dev libclang-dev libgtk-3-dev libxdo-dev xvfb mesa-vulkan-drivers
       - run: cargo build --locked --release --manifest-path packages/desktop/Cargo.toml
+      - name: Verify Windows application icon
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System.Runtime.InteropServices;
+          public static class ShellIcons {
+              [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+              public static extern uint ExtractIconEx(string file, int index, System.IntPtr large, System.IntPtr small, uint count);
+          }
+          '@
+          $exe = (Resolve-Path packages/desktop/target/release/shun-desktop.exe).Path
+          if ([ShellIcons]::ExtractIconEx($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -ne 1) {
+            throw "Expected one application icon group in the desktop executable"
+          }
       - run: cargo build --locked --release --manifest-path packages/native/Cargo.toml
       - shell: bash
         run: |

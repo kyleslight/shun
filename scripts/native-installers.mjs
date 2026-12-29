@@ -19,7 +19,7 @@ export function prepareDesktop(target,version,release) {
   const revision = read(join(source,'REVISION'))
   if (!/^[a-f0-9]{40}$/.test(revision) || read(join(source,'VERSION')) !== version) throw Error('Wrong native desktop build')
   run('git','merge-base','--is-ancestor',revision,'HEAD')
-  run('git','diff','--exit-code','--quiet',revision,'HEAD','--','packages/desktop/src','packages/desktop/services','packages/desktop/Cargo.*','packages/desktop/build.rs','packages/ipc','packages/native','src/renderer/src/assets')
+  run('git','diff','--exit-code','--quiet',revision,'HEAD','--','packages/desktop/src','packages/desktop/services','packages/desktop/Cargo.*','packages/desktop/build.rs','packages/desktop/shun.rc','resources/app-icon.ico','packages/ipc','packages/native','src/renderer/src/assets')
   const destination = join(release,win?'windows/win-unpacked':'linux/linux-unpacked')
   mkdirSync(join(destination,'bin'), {recursive:true})
   for(const [file,output] of [['shun-desktop',win?'Shun.exe':'shun'],['shun','bin/shun'+suffix]]){

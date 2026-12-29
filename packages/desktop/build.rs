@@ -5,7 +5,15 @@ fn main() {
     let version =
         env::var("SHUN_DESKTOP_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").into());
     println!("cargo:rustc-env=SHUN_BUNDLE_VERSION={version}");
-    if env::var("CARGO_CFG_TARGET_OS").unwrap() != "macos" {
+    let target = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if target == "windows" {
+        println!("cargo:rerun-if-changed=shun.rc");
+        println!("cargo:rerun-if-changed=../../resources/app-icon.ico");
+        embed_resource::compile("shun.rc", embed_resource::ParamsIncludeDirs(["../../resources"]))
+            .manifest_required()
+            .expect("Failed to embed the Shun application icon");
+    }
+    if target != "macos" {
         return;
     }
     println!("cargo:rerun-if-changed=Screenshot.swift");
