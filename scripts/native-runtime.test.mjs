@@ -70,7 +70,10 @@ test('Native CLI and service share an isolated durable task journal', {timeout:p
       assert.ok(report.function.parameters.required.includes('outcome'))
       step(last==='measure fixture'?'before-change':'observed','read',{path})
     }else if(scheduledStep==='before-change'){
-      step('apply-change','bash',{command:'printf updated > "' + path + '" && echo applied'})
+      const command=process.platform==='win32'
+        ? `[System.IO.File]::WriteAllText('${path.replaceAll("'", "''")}', 'updated'); Write-Output applied`
+        : 'printf updated > "' + path + '" && echo applied'
+      step('apply-change','bash',{command})
     }else if(scheduledStep==='apply-change'){
       step('verify-change','read',{path})
     }else if(scheduledStep==='verify-change'){
