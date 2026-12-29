@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { applyDefaultPluginInstallations, type Settings } from '../shared.ts'
+import { applyDefaultPluginInstallations, installMissingBundledPlugins, type Settings } from '../shared.ts'
 import { createPluginArchive, pluginPackageDigest, stagePluginArchive } from './plugin-archive.ts'
 import { normalizePermissionGrants } from '../plugin-manifest.ts'
 import { runPluginWorker } from './plugin-worker.ts'
@@ -291,10 +291,12 @@ test('bundled packages declare their tier and the required tier is the default i
   const registry = new PluginPackageRegistry(new URL('../../resources/plugins/', import.meta.url).pathname, installed, undefined, '0.1.34')
   await registry.refresh()
   const ids = registry.manifests().map(item => item.id).sort()
-  assert.deepEqual(ids, ['browser-preview', 'file-manager', 'git-workbench', 'sites', 'terminal'])
+  assert.deepEqual(ids, ['browser-preview', 'file-manager', 'git-workbench', 'presentations', 'sites', 'terminal'])
   assert.deepEqual(registry.manifests().filter(item => item.distribution === 'required').map(item => item.id).sort(), ids)
   const initial: Pick<Settings, 'plugins'> & { pluginDefaultsVersion: number } = { plugins: [], pluginDefaultsVersion: 0 }
-  const defaults = applyDefaultPluginInstallations(initial).plugins.map(item => item.id).sort()
+  const required = registry.manifests().filter(item => item.distribution === 'required')
+    .map(item => ({ id: item.id, permissions: item.permissions?.map(permission => permission.id) }))
+  const defaults = installMissingBundledPlugins(applyDefaultPluginInstallations(initial), required).plugins.map(item => item.id).sort()
   assert.deepEqual(ids, defaults)
 })
 

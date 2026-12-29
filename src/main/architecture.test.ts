@@ -233,7 +233,7 @@ test('Chrome extension and browser adapter agree on tab control, downloads and r
   assert.match(service, /releaseRun[\s\S]*#releaseSessions\(active, 'suspended'\)/)
   assert.match(service, /snapshot[\s\S]*#persistSnapshot[\s\S]*#releaseSessions\(\[session\], 'suspended'\)/)
   const parsedManifest = JSON.parse(manifest)
-  assert.deepEqual(parsedManifest.permissions.sort(), ['alarms', 'debugger', 'downloads', 'scripting', 'tabs'])
+  assert.deepEqual(parsedManifest.permissions.sort(), ['alarms', 'debugger', 'downloads', 'scripting', 'tabGroups', 'tabs'])
   assert.deepEqual(parsedManifest.host_permissions, ['http://*/*', 'https://*/*'])
   assert.equal(parsedManifest.content_security_policy.extension_pages, "script-src 'self'; object-src 'self'; connect-src ws://127.0.0.1:*")
   assert.equal(parsedManifest.icons['128'], 'icons/icon-128.png')

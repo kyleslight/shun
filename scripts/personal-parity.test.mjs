@@ -125,7 +125,9 @@ test('parallel research matches the earlier concurrency limit, isolation, digest
       delta={content:'Done'}
     }else{
       assert.ok(names.includes('research_fanout'))
-      assert.ok(messages.some(m=>m.role==='system'&&m.content.includes('use research_fanout')))
+      const fanout=tools.find(t=>t.function.name==='research_fanout').function
+      assert.match(fanout.description,/independent lines of inquiry in parallel/i)
+      assert.match(fanout.description,/in-depth, independent investigations/i)
       delta={tool_calls:[{index:0,id:'lines',type:'function',function:{name:'research_fanout',arguments:JSON.stringify({questions})}}]}
     }
     res.writeHead(200,{'content-type':'text/event-stream'})
