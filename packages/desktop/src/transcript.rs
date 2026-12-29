@@ -142,7 +142,7 @@ impl Selection {
     pub fn finish(&mut self) {
         self.dragging = false;
     }
-    fn selected_text(&self, turns: &[Value]) -> String {
+    fn selected_text(&self, turns: &[Value], tasks: &[Value]) -> String {
         let (a, b) = (self.start.min(self.end), self.start.max(self.end));
         if a == b || b.0 >= turns.len() {
             return String::new();
@@ -151,7 +151,7 @@ impl Selection {
         for (i, turn) in turns.iter().enumerate().take(b.0 + 1).skip(a.0) {
             let mut parts = vec![];
             if turn["blocks"].is_array() {
-                collect_parts(&turn["blocks"], &mut parts)
+                collect_parts(&turn["blocks"], tasks, &mut parts)
             } else {
                 let raw = field(turn, "content");
                 parts.push(if raw.is_empty() {
@@ -177,31 +177,58 @@ impl Selection {
         }
         out.join("\n")
     }
-    pub fn copy(&self, turns: &[Value], cx: &mut App) {
-        let text = self.selected_text(turns);
+    pub fn copy(&self, turns: &[Value], tasks: &[Value], cx: &mut App) {
+        let text = self.selected_text(turns, tasks);
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text))
         }
     }
 }
 
+// Resolve bare task references from the current task list. Preserve authored
+// Markdown labels and use the same text for selection offsets and rendering.
+fn span_text<'a>(span: &'a Value, tasks: &'a [Value]) -> &'a str {
+    let text = span["text"].as_str().unwrap_or_default();
+    let Some(url) = span["href"].as_str() else { return text };
+    let Some(id) = url.strip_prefix("shun://task/") else { return text };
+    if !text.trim().is_empty() && text != "↗" && text != url {
+        return text;
+    }
+    tasks.iter().find(|task| task["id"] == id)
+        .and_then(|task| task["title"].as_str()).map(str::trim)
+        .filter(|title| !title.is_empty() && *title != url && *title != "↗")
+        .unwrap_or_else(|| theme::tr("Subtask", "子任务"))
+}
+
+#[::core::prelude::v1::test]
+fn task_reference_uses_the_visible_title_for_selection() {
+    let tasks = [json!({"id":"abc","title":"安装 OpenSSH"})];
+    let link = json!({"href":"shun://task/abc","text":"↗"});
+    assert_eq!(span_text(&link, &tasks), "安装 OpenSSH");
+    assert_eq!(span_text(&link, &[]), theme::tr("Subtask", "子任务"));
+    assert_eq!(span_text(&json!({"href":"shun://task/abc","text":"查看进度"}), &tasks), "查看进度");
+    let turns = [json!({"blocks":[{"kind":"paragraph","spans":[{"text":"在"},link,{"text":"里"}]}]})];
+    let sel = Selection { start: (0, 0, "在".len()), end: (0, 0, "在安装 OpenSSH".len()), dragging: false };
+    assert_eq!(sel.selected_text(&turns, &tasks), "安装 OpenSSH");
+}
+
 // Rebuild only on copy. Pointer events can skip whole blocks and virtualized rows.
-fn collect_parts(blocks: &Value, out: &mut Vec<String>) {
+fn collect_parts(blocks: &Value, tasks: &[Value], out: &mut Vec<String>) {
     let spans = |v: &Value| {
         v.as_array()
             .into_iter()
             .flatten()
-            .filter_map(|s| s["text"].as_str())
+            .map(|s| span_text(s, tasks))
             .collect::<String>()
     };
     for b in blocks.as_array().into_iter().flatten() {
         match b["kind"].as_str().unwrap_or_default() {
             "list" => {
                 for item in b["items"].as_array().into_iter().flatten() {
-                    collect_parts(&item["children"], out)
+                    collect_parts(&item["children"], tasks, out)
                 }
             }
-            "quote" => collect_parts(&b["children"], out),
+            "quote" => collect_parts(&b["children"], tasks, out),
             "table" => {
                 for row in b["rows"].as_array().into_iter().flatten() {
                     out.extend(row.as_array().into_iter().flatten().map(spans))
@@ -215,6 +242,7 @@ fn collect_parts(blocks: &Value, out: &mut Vec<String>) {
 }
 
 struct Message<'a> {
+    tasks: &'a [Value],
     chat: bool,
     user: bool,
     index: usize,
@@ -310,7 +338,7 @@ impl Message<'_> {
         let a = self.selection.start.min(self.selection.end);
         let b = self.selection.start.max(self.selection.end);
         for span in spans.as_array().into_iter().flatten() {
-            let value = span["text"].as_str().unwrap_or_default();
+            let value = span_text(span, self.tasks);
             if value.is_empty() {
                 continue;
             }
@@ -469,7 +497,7 @@ impl Message<'_> {
                                             size(width, h - px(3.)),
                                         );
                                         w.paint_quad(
-                                            fill(rect, theme::color(0x292929)).corner_radii(px(5.)),
+                                            fill(rect, rgba(if theme::light() { 0x0000000c } else { 0xffffff10 })).corner_radii(px(4.)),
                                         );
                                     }
                                     start = end;
@@ -974,9 +1002,9 @@ impl Message<'_> {
 
 fn chat_bubble(user: bool) -> Div {
     let surface = if user {
-        theme::tinted(theme::color(0x292929), 0.26)
+        theme::tinted(theme::color(0x212121), if theme::light() { 0.13 } else { 0.16 })
     } else {
-        theme::color(0x212121)
+        theme::color(0x1d1d1d)
     };
     div()
         .min_w_0()
@@ -1054,7 +1082,7 @@ fn message_menu(
                 if start != 0 || end < blocks.len() {
                     if let Some(group) = blocks.get(start..end) {
                         let mut parts = Vec::new();
-                        collect_parts(&Value::Array(group.to_vec()), &mut parts);
+                        collect_parts(&Value::Array(group.to_vec()), &s.tasks, &mut parts);
                         content = parts.join("\n");
                     }
                 }
@@ -1087,6 +1115,7 @@ pub(super) fn turn(view: Entity<Desktop>, index: usize, cx: &App) -> AnyElement 
     let turn = &state.turns[index];
     let chat = state.personal();
     let mut msg = Message {
+        tasks: &state.tasks,
         chat,
         user: turn["role"] == "user",
         index,
@@ -1566,7 +1595,7 @@ fn reverse_selection_includes_skipped_blocks_and_unicode() {
         end: (0, 0, 3),
         dragging: false,
     };
-    assert_eq!(sel.selected_text(&turns), "好\n中间\nen");
+    assert_eq!(sel.selected_text(&turns, &[]), "好\n中间\nen");
 }
 
 #[::core::prelude::v1::test]

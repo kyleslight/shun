@@ -20,23 +20,6 @@ pub fn install(window: &gpui::Window) {
         return;
     };
     let hwnd = handle.hwnd.get() as HWND;
-    // The platform backend reserves non-client space with an opaque titlebar
-    // but only adds WS_CAPTION itself for dialogs.
-    unsafe {
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        if style & WS_CAPTION != WS_CAPTION {
-            SetWindowLongW(hwnd, GWL_STYLE, (style | WS_CAPTION) as i32);
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
     // GC_PAN, GC_PAN_WITH_SINGLE_FINGER_VERTICALLY, GC_PAN_WITH_INERTIA
     let config = GESTURECONFIG {
         dwID: GID_PAN,

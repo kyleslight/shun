@@ -244,20 +244,15 @@ impl Updater {
         }
     }
     pub fn control(&self, cx: &Context<Desktop>) -> Option<impl IntoElement> {
-        let label = match &self.state {
+        let (symbol, label) = match &self.state {
             State::Idle => return None,
-            State::Offer(v) => format!("{} v{v}", theme::tr("Update", "更新")),
-            State::Downloading => theme::tr("Downloading…", "下载中…").into(),
-            State::Ready(_) => theme::tr("Install & quit", "安装并退出").into(),
-            State::Retry => theme::tr("Retry", "重试").into(),
+            State::Offer(v) => (Some(icon!("app-update", 16.)), v.clone()),
+            State::Downloading => (Some(icon!("download", 15.)), theme::tr("Fetching", "下载中").into()),
+            State::Ready(_) => (None, theme::tr("Install & quit", "安装并退出").into()),
+            State::Retry => (Some(icon!("refresh-cw", 14.)), theme::tr("Retry", "重试").into()),
         };
         Some(
-            div()
-                .id("app-update")
-                .ml_auto()
-                .text_size(px(11.))
-                .text_color(rgb(theme::accent()))
-                .child(label)
+            chrome::update_control(symbol, label)
                 .when(!matches!(self.state, State::Downloading), |d| {
                     d.cursor_pointer().on_click(cx.listener(|s, _, _, cx| {
                         let u = &mut s.updater;

@@ -719,7 +719,10 @@ impl Desktop {
         }
         card
     }
-    pub fn settings(&self, cx: &Context<Self>) -> impl IntoElement {
+    pub fn settings(&self, w: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let width = f32::from(w.viewport_size().width);
+        let stacked = width < 900.;
+        let narrow = width < 660.;
         let page = self.prefs.page;
         let defaults = page == "model";
         let section = match page {
@@ -759,7 +762,7 @@ impl Desktop {
             ),
         };
         let mut nav = div()
-            .w(px(188.))
+            .w(px(if narrow { 146. } else { 188. }))
             .flex_none()
             .flex()
             .flex_col()
@@ -812,11 +815,12 @@ impl Desktop {
             }
             nav = nav.child(
                 row(key)
+                    .when(narrow, |d| d.px(px(4.)).gap(px(6.)))
                     .font_weight(FontWeight(470.))
                     .h(px(35.))
                     .text_size(px(12.))
                     .child(icon)
-                    .child(label)
+                    .child(div().min_w_0().child(label))
                     .when(section == key, |r| {
                         r.bg(crate::theme::color(0x292929))
                             .text_color(crate::theme::color(0xeeeeee))
@@ -844,8 +848,7 @@ impl Desktop {
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
-            .pl(px(38.))
-            .pr(px(34.))
+            .px(px(if stacked { 16. } else { 36. }))
             .pt(px(30.))
             .pb(px(72.))
             .child(
@@ -855,7 +858,8 @@ impl Desktop {
                     .justify_between()
                     .child(
                         title(heading)
-                            .text_size(px(21.))
+                            .min_w_0()
+                            .text_size(px(if narrow { 17. } else { 21. }))
                             .font_weight(FontWeight(610.)),
                     )
                     .when(page == "providers", |d| {
@@ -1217,11 +1221,15 @@ impl Desktop {
                         .find(|c| c["id"] == self.ui.config["providerId"])
                 })
                 .or_else(|| connections.first());
-            let mut providers = div().flex().flex_col().w(px(176.)).flex_none();
+            let mut providers = div().flex().flex_none().when_else(stacked,
+                |d| d.w_full().flex_wrap().gap(px(4.)),
+                |d| d.flex_col().w(px(176.)),
+            );
             for (i, c) in connections.iter().enumerate() {
                 let id = field(c, "id");
                 providers = providers.child(
                     row(("provider", i))
+                        .when(stacked, |r| r.w(px(176.)).max_w_full())
                         .h(px(47.))
                         .px(px(7.))
                         .gap(px(6.))
@@ -1245,7 +1253,7 @@ impl Desktop {
                                 ),
                         )
                         .when(Some(c) == selected, |d| d.child(icon!("check", 14.)))
-                        .when(Some(c) == selected, |r| r.bg(crate::theme::color(0x2b2b2b)))
+                        .when(Some(c) == selected, |r| r.bg(theme::color(0x262626)))
                         .on_click(cx.listener(move |s, _, _, cx| {
                             s.prefs.connection = id.clone();
                             s.prefs.page = if defaults { "model" } else { "providers" };
@@ -1258,7 +1266,8 @@ impl Desktop {
                         })),
                 )
             }
-            let mut detail = div().flex().flex_col().gap(px(10.)).flex_1().min_w_0();
+            let mut detail = div().flex().flex_col().gap(px(10.)).min_w_0()
+                .when_else(stacked, |d| d.w_full(), |d| d.flex_1());
             if let Some(c) = selected {
                 let provider = field(c, "id");
                 let discover = provider.clone();
@@ -1312,11 +1321,7 @@ impl Desktop {
                             s.ui.failed = false;
                             let _=s.tx.send(json!({"op":"discover","providerId":discover}));
                             cx.notify()
-                        }))))
-                    .child(div().flex().items_center().gap(px(6.)).px(px(6.)).text_size(px(11.)).text_color(theme::color(0x929292))
-                        .child(div().w(px(28.))).child(div().flex_1().child(theme::label("Model ID")))
-                        .child(div().w(px(94.)).child(theme::label("Context"))).child(div().w(px(94.)).child(theme::label("Max output")))
-                        .child(div().w(px(66.)).text_center().child(theme::label("Test"))).child(div().w(px(28.))));
+                        }))));
                 if page == "remove" {
                     let remove = provider.clone();
                     detail = detail.child(theme::label("Remove this provider?")).child(
@@ -1357,20 +1362,28 @@ impl Desktop {
                     let current = pid == self.ui.config["providerId"] && model == self.model;
                     let choose_provider = pid.clone();
                     let choice = model.clone();
-                    let cell = |key: &str| {
-                        div().w(px(94.)).text_size(px(12.)).child(
-                            m[key]
-                                .as_u64()
-                                .map(|n| n.to_string())
-                                .unwrap_or_else(|| "—".into()),
-                        )
+                    let limit = |key: &str, label: &'static str| {
+                        let value = m[key].as_u64().map(|n| n.to_string()).unwrap_or_else(|| "—".into());
+                        div().flex().items_center().gap(px(5.)).flex_none()
+                            .child(theme::label(label))
+                            .child(div().text_color(theme::color(0xababab)).child(value))
                     };
-                    let mut line=div().flex().gap(px(6.)).items_center().p(px(6.)).rounded(px(8.)).bg(theme::color(0x191919))
-                    .child(row(("choose",i)).p_0().size(px(28.)).justify_center()
-                        .child(div().size(px(17.)).rounded_full().border_1().border_color(theme::color(0x444444)).flex().items_center().justify_center()
-                            .when(current,|d|d.bg(rgb(theme::accent())).child(icon!("check",12.).text_color(rgb(0xffffff)))))
-                        .on_click(cx.listener(move|s,_,_,_|if !current{let _=s.tx.send(json!({"op":"choose","id":s.selected,"providerId":choose_provider,"model":choice}));})))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).child(model.clone())).child(cell("contextWindow")).child(cell("maxOutputTokens"));
+                    let limits = div().flex().flex_wrap().gap(px(12.)).text_size(px(11.))
+                        .line_height(px(16.)).text_color(theme::color(0x929292))
+                        .child(limit("contextWindow", "Context"))
+                        .child(limit("maxOutputTokens", "Max output"));
+                    let select = row(("choose", i)).p_0().size(px(26.)).justify_center()
+                        .child(div().size(px(16.)).rounded_full().border_1()
+                            .border_color(theme::color(0x444444)).flex().items_center().justify_center()
+                            .when(current, |d| d.bg(rgb(theme::accent())).child(icon!("check", 12.).text_color(rgb(0xffffff)))))
+                        .on_click(cx.listener(move |s, _, _, _| if !current {
+                            let _ = s.tx.send(json!({"op":"choose","id":s.selected,"providerId":choose_provider,"model":choice}));
+                        }));
+                    // Give the identifier the full row. Model variants often differ only at the end.
+                    let name = div().flex().items_center().gap(px(6.)).child(select)
+                        .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(19.))
+                            .font_weight(FontWeight(530.)).child(model.clone()));
+                    let mut actions = div().flex().flex_none().gap(px(4.)).items_center();
                     let mut test_label = theme::label("Test").to_owned();
                     if let Some((p, id, res)) = &self.prefs.probe
                         && p == &pid
@@ -1386,7 +1399,7 @@ impl Desktop {
                     }
                     let probe = pid.clone();
                     let deployment = model.clone();
-                    line=line.child(row(("test",i)).w(px(66.)).h(px(28.)).px(px(3.)).justify_center().text_size(px(11.)).bg(theme::color(0x262626)).child(test_label).on_click(cx.listener(move|s,_,_,cx|{
+                    actions=actions.child(row(("test",i)).min_w(px(66.)).h(px(28.)).px(px(3.)).justify_center().text_size(px(11.)).bg(theme::color(0x262626)).child(test_label).on_click(cx.listener(move|s,_,_,cx|{
                         s.prefs.probe=Some((probe.clone(),deployment.clone(),Value::Null));
                         let _=s.tx.send(json!({"op":"probe-model","providerId":probe,"model":deployment}));cx.notify()
                     })));
@@ -1395,7 +1408,7 @@ impl Desktop {
                         && m["maxOutputTokens"].is_number()
                     {
                         let provider_id = pid.clone();
-                        line = line.child(
+                        actions = actions.child(
                             row(("limits", i))
                                 .size(px(28.))
                                 .p_0()
@@ -1416,6 +1429,11 @@ impl Desktop {
                                 })),
                         )
                     }
+                    let line = div().flex().flex_col().gap(px(3.)).pb(px(10.))
+                        .border_b_1().border_color(theme::color(0x313131))
+                        .child(name)
+                        .child(div().flex().flex_wrap().pl(px(32.)).gap(px(6.))
+                            .items_center().justify_between().child(limits).child(actions));
                     detail = detail.child(line)
                 }
                 if page != "remove" {
@@ -1438,6 +1456,7 @@ impl Desktop {
                     .flex()
                     .items_start()
                     .gap(px(18.))
+                    .when(stacked, |d| d.flex_col())
                     .child(providers)
                     .child(detail),
             );
@@ -1447,8 +1466,9 @@ impl Desktop {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(rgba(0x00000070))
-            .p(px(24.))
+            .bg(rgba(if theme::light() { 0x00000042 } else { 0x00000070 }))
+            .p(px(if narrow { 8. } else { 24. }))
+            .when(chrome::integrated_caption(w), |d| d.pt(px(chrome::HEADER_HEIGHT + 4.)))
             .track_focus(&self.panel_focus)
             .flex()
             .justify_center()

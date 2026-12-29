@@ -111,6 +111,9 @@ pub fn check(window: &mut Window, cx: &mut Context<Desktop>, path: String) {
                 assert!((y..y + (30. * scale) as u32).any(|j| {
                     (x..x + (40. * scale) as u32).any(|i| frame.get_pixel(i, j).0[0] > 200)
                 }));
+                // The running exchange fills the viewport. Reveal the earlier reply first.
+                handle.read(cx).scroll.scroll_to(gpui::ListOffset::default());
+                w.draw(cx).clear(cx);
                 let position = BUBBLE.get().center();
                 w.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
@@ -140,7 +143,7 @@ pub fn check(window: &mut Window, cx: &mut Context<Desktop>, path: String) {
                 let progress = &live["blocks"][1]["tools"][0]["progress"];
                 assert_eq!(progress["progressTarget"], "周六去海边的公交路线");
                 assert_eq!(progress["progressCount"], "1/2");
-                assert!(s.personal() && s.exchange.is_none() && s.ui.panel == "message-actions");
+                assert!(s.personal() && s.exchange == Some(2) && s.ui.panel == "message-actions");
                 assert_eq!(s.ui.data["text"], "我查一下周六的天气。");
                 let p = s.ui.anchor;
                 click(w, cx, f32::from(p.x) + 18., f32::from(p.y) + 28.);

@@ -68,7 +68,7 @@ struct Desktop {
     prefs: preferences::Preferences,
     shortcut: preferences::Shortcut,
     panels: panels::PanelState,
-    mark: Arc<Image>,
+    mark: Arc<RenderImage>,
     mark_accent: u32,
     mark_light: bool,
     open_tools: HashMap<(String, String), Value>,
@@ -155,7 +155,7 @@ impl Desktop {
                 width: motion::restored_width(window),
                 ..Default::default()
             },
-            mark: chrome::assistant_mark(),
+            mark: chrome::assistant_mark(cx),
             mark_accent: theme::accent(),
             mark_light: theme::light(),
             open_tools: Default::default(),
@@ -1170,7 +1170,7 @@ impl Render for Desktop {
             self.shortcut = preferences::Shortcut::update(preferences::CaptureAction::Poll);
         }
         if self.mark_light != theme::light() || self.mark_accent != theme::accent() {
-            self.mark = chrome::assistant_mark();
+            self.mark = chrome::assistant_mark(cx);
             self.mark_accent = theme::accent();
             self.mark_light = theme::light();
         }
@@ -1200,7 +1200,7 @@ impl Render for Desktop {
         let mut feed = div()
             .id("feed")
             .track_focus(&self.feed_focus)
-            .on_action(cx.listener(|s, _: &editor::Copy, _, cx| s.selection.copy(&s.turns, cx)))
+            .on_action(cx.listener(|s, _: &editor::Copy, _, cx| s.selection.copy(&s.turns, &s.tasks, cx)))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|s, _, _, _| s.selection.finish()),
@@ -1280,7 +1280,7 @@ impl Render for Desktop {
             .flex_col()
             .items_center()
             .relative()
-            .when(!personal, |d| d.child(self.header(w, cx)));
+            .when(!personal, |d| d.child(self.header(w, cx, workbench_open)));
         let mut dock = div()
             .flex_1()
             .min_h_0()
@@ -1337,7 +1337,7 @@ impl Render for Desktop {
             stage = stage.child(dock.child(composer));
         }
         if personal {
-            stage = stage.child(self.header(w, cx).absolute().top_0().left_0().h(px(68.)));
+            stage = stage.child(self.header(w, cx, workbench_open).absolute().top_0().left_0().h(px(68.)));
         }
         div()
             .relative()
@@ -1404,22 +1404,23 @@ impl Render for Desktop {
             )
             .children(self.animated_sidebar(w, cx))
             .child(if hub {
-                self.hub(cx)
+                self.hub(cx).when(chrome::integrated_caption(w), |d| d.mt(px(chrome::HEADER_HEIGHT)))
             } else if self.ui.panel == "schedules" {
-                self.schedules_page(cx)
+                self.schedules_page(cx).when(chrome::integrated_caption(w), |d| d.mt(px(chrome::HEADER_HEIGHT)))
             } else {
                 stage
             })
-            .when(workbench_open,|d|d.child(self.workbench_panel(plugin_width,cx))).when(plugin_width > 0. && !workbench_open, |d| d.child(self.plugin_toolbar(plugin_width,cx)))
-            .when(self.has_rail(), |d| d.child(self.project_rail(cx)))
+            .when(workbench_open,|d|d.child(self.workbench_panel(plugin_width,cx).when(chrome::integrated_caption(w), |d| d.mt(px(chrome::HEADER_HEIGHT))))).when(plugin_width > 0. && !workbench_open, |d| d.child(self.plugin_toolbar(plugin_width,cx)))
+            .when(self.has_rail(), |d| d.child(self.project_rail(cx).when(chrome::integrated_caption(w), |r| r.mt(px(chrome::HEADER_HEIGHT)))))
             .when(workbench_open, |d| d.child(self.workbench_divider(plugin_width, cx)))
             .when(self.sidebar && self.ui.transition.is_none(), |d| d.child(self.divider(w,cx)))
-            .when(self.ui.panel == "settings", |d| d.child(self.settings(cx)))
+            .when(self.ui.panel == "settings", |d| d.child(self.settings(w, cx)))
             .when(
                 plugin_width == 0. && !hub && !matches!(self.ui.panel, "" | "context" | "settings" | "schedules"),
                 |d| d.child(self.overlay(w, cx)),
             )
             .when_some(self.preview.as_ref(),|d,p|d.child(p.render(&self.panel_focus,w,cx)))
+            .when(chrome::integrated_caption(w), |d| d.child(chrome::caption_buttons(w, self.preview.is_some())))
             .when(!self.feedback.copies.is_empty(), |d| {
                 d.child(self.copy_toasts())
             })
@@ -1467,7 +1468,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Shun".into()),
-                    appears_transparent: !cfg!(windows),
+                    appears_transparent: true,
                     traffic_light_position: cfg!(target_os = "macos").then_some(point(px(16.), px(17.))),
                 }),
                 ..Default::default()

@@ -67,7 +67,7 @@ pub(super) fn resize_handle(id: &'static str, t: f32) -> Stateful<Div> {
         .cursor_col_resize()
 }
 
-pub(super) fn assistant_mark() -> Arc<Image> {
+pub(super) fn assistant_mark(cx: &App) -> Arc<RenderImage> {
     let c = if theme::light() {
         theme::tinted(rgb(0x8296b8), 0.35)
     } else {
@@ -76,7 +76,9 @@ pub(super) fn assistant_mark() -> Arc<Image> {
     let [r, g, b] = [c.r, c.g, c.b].map(|v| (v * 255.).round() as u8);
     let svg = include_str!("../icons/assistant.svg")
         .replace("currentColor", &format!("#{r:02x}{g:02x}{b:02x}"));
-    Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
+    // The mark must already be available when the first navigation row paints.
+    cx.svg_renderer().render_single_frame(svg.as_bytes(), 0.5)
+        .expect("bundled assistant mark")
 }
 
 #[derive(Default)]
@@ -127,6 +129,24 @@ pub(super) fn button(id: impl Into<ElementId>, size: f32) -> Stateful<Div> {
         .hover(|s| s.text_color(crate::theme::color(0xe6e6e6)))
         .active(|s| s.bg(crate::theme::color(0x323232)))
 }
+pub(super) fn update_control(symbol: Option<Svg>, label: String) -> Stateful<Div> {
+    let ink = theme::color(0x92b2ee);
+    div()
+        .id("app-update")
+        .ml_auto()
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(px(30.))
+        .gap(px(4.))
+        .whitespace_nowrap()
+        .text_size(px(11.))
+        .font_weight(FontWeight(510.))
+        .text_color(ink)
+        .when_some(symbol, |d, icon| d.child(icon.text_color(ink)))
+        .child(label)
+}
+
 pub(super) fn label(path: &str) -> String {
     std::path::Path::new(path)
         .file_name()
@@ -147,17 +167,60 @@ fn age(t: &Value) -> String {
         _ => format!("{}d", seconds / 86400),
     }
 }
+pub(super) const HEADER_HEIGHT: f32 = 48.;
+const NAV_ICON: f32 = 18.;
+const NAV_CENTER: f32 = 12. + 3. + 10. + NAV_ICON / 2.;
+pub(super) const CAPTION_WIDTH: f32 = 3. * 46.;
+
+pub(super) fn integrated_caption(w: &Window) -> bool {
+    cfg!(windows) && !w.is_fullscreen()
+}
+
+pub(super) fn caption_buttons(w: &Window, preview: bool) -> Div {
+    use WindowControlArea::{Close, Max, Min};
+    let minimize = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><path d="M1 5.5h10v1H1z"/></svg>"#;
+    let maximize = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><path fill="none" stroke="black" d="M1.5 1.5h9v9h-9z"/></svg>"#;
+    let restore = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><path fill="none" stroke="black" d="M1.5 3.5h7v7h-7zM3.5 3.5v-2h7v7h-2"/></svg>"#;
+    let close = br#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12"><path stroke="black" d="m1 1 10 10M1 11 11 1"/></svg>"#;
+    let zoom: &[u8] = if w.is_maximized() { restore } else { maximize };
+    let mut group = div().absolute().top_0().right_0().flex().occlude()
+        .when(preview, |d| d.bg(rgba(0x00000080)));
+    // The platform maps these regions to native non-client hit tests, including
+    // HTMAXBUTTON for Snap Layouts. Don't dispatch a second action on click.
+    for (id, area, glyph) in [
+        ("window-min", Min, minimize.as_slice()),
+        ("window-zoom", Max, zoom),
+        ("window-close", Close, close.as_slice()),
+    ] {
+        group = group.child(
+            div().id(id).group(id).w(px(CAPTION_WIDTH / 3.)).h(px(HEADER_HEIGHT))
+                .flex().items_center().justify_center()
+                .text_color(theme::color(0xe8e8e8))
+                .window_control_area(area)
+                .hover(move |d| if id == "window-close" {
+                    d.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
+                } else {
+                    d.bg(theme::color(0x292929))
+                })
+                .child(svg().data(glyph).size(px(12.)).text_color(if preview { rgb(0xffffff) } else { theme::color(0xe8e8e8) })
+                    .when(id == "window-close", |s| s.group_hover(id, |s| s.text_color(rgb(0xffffff))))),
+        );
+    }
+    group
+}
+
 fn dragbar() -> Div {
-    div()
-        .h(px(48.))
-        .flex_none()
-        .on_mouse_down(MouseButton::Left, |e, w, _| {
-            if e.click_count == 2 {
-                w.zoom_window()
-            } else {
-                w.start_window_move()
-            }
-        })
+    let bar = div().h(px(HEADER_HEIGHT)).flex_none();
+    if cfg!(windows) {
+        return bar.window_control_area(WindowControlArea::Drag);
+    }
+    bar.on_mouse_down(MouseButton::Left, |e, w, _| {
+        if e.click_count == 2 {
+            w.zoom_window()
+        } else {
+            w.start_window_move()
+        }
+    })
 }
 fn ring(percent: f32) -> impl IntoElement {
     canvas(
@@ -598,7 +661,7 @@ impl Desktop {
         .detach()
     }
     fn toggle(&self, cx: &Context<Self>) -> impl IntoElement {
-        button("sidebar-toggle", 28.)
+        button("sidebar-toggle", 28.).occlude()
             .child(
                 if self.sidebar {
                     icon!("panel-left-close", 16.)
@@ -610,16 +673,22 @@ impl Desktop {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|s, _, w, cx| s.toggle_sidebar(w, cx)))
     }
-    pub fn header(&self, w: &Window, cx: &Context<Self>) -> Div {
+    pub fn header(&self, w: &Window, cx: &Context<Self>, workbench_open: bool) -> Div {
+        // Only a separate workbench can host the caption above its own panel.
+        let reserve = if integrated_caption(w) && !workbench_open {
+            CAPTION_WIDTH + 8.
+        } else {
+            22.
+        };
         let mut head = div()
             .w_full()
             .relative()
             .flex()
             .items_center()
             .flex_none()
-            .h(px(48.))
-            .pr(px(22.))
-            .when(!self.personal(), |d| {
+            .h(px(HEADER_HEIGHT))
+            .pr(px(reserve))
+            .when(!self.personal() && !self.selected.is_empty(), |d| {
                 d.border_b_1().border_color(crate::theme::color(0x282828))
             })
             .when(self.personal(), |d| d.child(motion::header_fade()))
@@ -628,7 +697,7 @@ impl Desktop {
                 d.pl(px(if !cfg!(target_os = "macos") || w.is_fullscreen() { 60. } else { 130. })).child(
                     div()
                         .absolute()
-                        .left(px(if !cfg!(target_os = "macos") || w.is_fullscreen() { 19. } else { 84. }))
+                        .left(px(if !cfg!(target_os = "macos") || w.is_fullscreen() { NAV_CENTER - 14. } else { 84. }))
                         .top(px(10.))
                         .child(self.toggle(cx)),
                 )
@@ -655,7 +724,6 @@ impl Desktop {
                             .items_center()
                             .gap(px(5.))
                             .text_size(px(10.))
-                            .bg(crate::theme::color(0x262626))
                             .child(
                                 div()
                                     .size(px(5.))
@@ -682,12 +750,14 @@ impl Desktop {
                     self.selected.clone(),
                     "task",
                     cx,
-                ));
+                ).occlude());
         }
         let personal = self.personal();
         head.child(
             div()
+                .occlude()
                 .ml_auto()
+                .when(integrated_caption(w), |d| d.h(px(HEADER_HEIGHT)).items_center().self_start())
                 .flex()
                 .gap(px(2.))
                 .when(!personal && self.ui.project["head"].is_string(), |d| {
@@ -753,14 +823,14 @@ impl Desktop {
             .flex_none()
             .bg(crate::theme::color(0x191919))
             .border_r_1()
-            .border_color(crate::theme::color(DIVIDER_LINE))
+            .border_color(if theme::light() { rgb(0xededed) } else { theme::color(DIVIDER_LINE) })
             .px(px(12.))
             .pb(px(12.))
             .child(
                 dragbar()
                     .flex()
                     .items_center()
-                    .pl(px(if !cfg!(target_os = "macos") || w.is_fullscreen() { 7. } else { 72. }))
+                    .pl(px(if !cfg!(target_os = "macos") || w.is_fullscreen() { NAV_CENTER - 12. - 14. } else { 72. }))
                     .child(self.toggle(cx)),
             )
             .child(
@@ -773,7 +843,7 @@ impl Desktop {
                     .child(
                         row("assistant")
                             .when(self.personal(), |d| d.bg(crate::theme::color(0x2c2c2c)))
-                            .child(self.mark(19.))
+                            .child(self.mark(NAV_ICON))
                             .child("Shun")
                             .on_click(cx.listener(|s, _, w, cx| {
                                 if let Some(t) = s.tasks.iter().find(|t| {
@@ -787,7 +857,7 @@ impl Desktop {
                     )
                     .child(
                         row("new")
-                            .child(icon!("plus", 19.))
+                            .child(icon!("plus", NAV_ICON))
                             .child(theme::tr("New task", "新建任务"))
                             .child(
                                 div()
@@ -807,7 +877,7 @@ impl Desktop {
                     )
                     .child(
                         row("search")
-                            .child(icon!("search", 19.))
+                            .child(icon!("search", NAV_ICON))
                             .child(theme::tr("Search", "搜索"))
                             .child(
                                 div()
@@ -827,7 +897,7 @@ impl Desktop {
                     .when(self.ui.archived, |nav| {
                         nav.child(
                             row("back-to-tasks")
-                                .child(icon!("arrow-left", 19.))
+                                .child(icon!("arrow-left", NAV_ICON))
                                 .child(theme::tr("Back to tasks", "返回任务列表"))
                                 .on_click(cx.listener(|s, _, w, cx| s.show_archive(false, w, cx))),
                         )
@@ -898,15 +968,14 @@ impl Desktop {
                         .group("folder")
                         .mt(px(8.))
                         .h(px(30.))
-                        .gap(px(9.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::color(0xcbcbcb))
                         .text_size(px(13.))
-                        .child(if collapsed {
-                            icon!("chevron-right", 15.)
+                        .child(div().w(px(NAV_ICON)).flex_none().flex().justify_center().child(if collapsed {
+                            icon!("chevron-right", 16.)
                         } else {
-                            icon!("folder-open", 15.)
-                        })
+                            icon!("folder-open", 16.)
+                        }))
                         .child(div().flex_1().min_w_0().truncate().child(label(path)))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -957,7 +1026,7 @@ impl Desktop {
                         .px(px(9.))
                         .gap(px(2.))
                         .text_color(crate::theme::color(0xcbcbcb))
-                        .when(!path.is_empty(), |d| d.pl(px(35.)))
+                        .when(!path.is_empty(), |d| d.pl(px(10. + NAV_ICON + 11.)))
                         .when(selected, |d| d.bg(crate::theme::color(0x2c2c2c)))
                         .child(
                             div()
@@ -1020,7 +1089,9 @@ impl Desktop {
         }
         // Keep the last row fully scrollable above the fixed footer.
         tree = tree.child(div().flex_none().h(px(12.)));
+        let footer_button = if self.ui.width < 244. { 28. } else { 32. };
         let mut foot = div()
+            .pl(px(NAV_CENTER - 12. - footer_button / 2.))
             .h(px(41.))
             .flex_none()
             .flex()
@@ -1035,7 +1106,7 @@ impl Desktop {
             ("settings", icon!("settings", 16.)),
             ("more", icon!("ellipsis", 16.)),
         ] {
-            foot = foot.child(button(key, 32.).child(icon).on_click(cx.listener(
+            foot = foot.child(button(key, 32.).w(px(footer_button)).child(icon).on_click(cx.listener(
                 move |s, _, w, cx| {
                     if matches!(key, "plugins" | "settings") {
                         s.show_page(key, w, cx)
@@ -1099,23 +1170,18 @@ impl Desktop {
         let mut dock = div().w_full().flex_none().flex().flex_col();
         if self.selected.is_empty() {
             let mut project = div()
-                .ml(px(14.))
-                .h(px(34.))
-                .mb(px(-5.))
+                .ml(px(5.))
+                .h(px(32.))
                 .flex()
-                .pt(px(3.))
-                .px(px(4.))
-                .bg(crate::theme::color(0x212121))
-                .border_1()
-                .border_color(crate::theme::color(0x313131))
-                .rounded_t(px(10.))
+                .items_center()
+                .mb(px(3.))
                 .child(
-                    button("project", 24.)
+                    button("project", 28.)
                         .w_auto()
                         .px(px(9.))
                         .gap(px(7.))
-                        .text_size(px(11.))
-                        .text_color(crate::theme::color(0x929292))
+                        .text_size(px(12.))
+                        .text_color(theme::color(0xababab))
                         .child(icon!("folder-open", 14.))
                         .child(if self.ui.workspace.is_empty() {
                             "Choose project".into()
@@ -1144,22 +1210,22 @@ impl Desktop {
         let mut composer = div()
             .shadow(vec![BoxShadow {
                 color: if theme::light() {
-                    rgba(0x4a06201c).into()
+                    rgba(0x0000000e).into()
                 } else {
                     shadow.into()
                 },
-                offset: point(px(0.), px(15.)),
-                blur_radius: px(50.),
+                offset: point(px(0.), px(4.)),
+                blur_radius: px(18.),
                 spread_radius: px(0.),
                 inset: false,
             }])
             .w_full()
             .flex()
             .flex_col()
-            .bg(crate::theme::color(0x212121))
+            .bg(if theme::light() { rgb(0xffffff) } else { rgb(0x202020) })
             .border_1()
-            .border_color(crate::theme::color(0x313131))
-            .rounded(px(15.));
+            .border_color(theme::color(0x313131))
+            .rounded(px(16.));
         if let Some(quote) = self.ui.quotes.get(&self.selected) {
             let strip = div().relative();
             #[cfg(feature = "visual-check")]
@@ -1249,7 +1315,7 @@ impl Desktop {
                 .child(editor.px(px(14.)).py(px(7.)).min_h(px(40.)));
             bar = bar.items_center().pb(px(8.)).child(div().flex_1());
         } else if chat {
-            composer = composer.rounded(px(23.)).bg(theme::color(0x242424));
+            composer = composer.rounded(px(23.));
             bar = bar
                 .items_end()
                 .py(px(7.))
@@ -1349,9 +1415,9 @@ impl Desktop {
                     .bg(rgb(if enabled || self.running {
                         if theme::light() { 0x242424 } else { 0xe5e5e5 }
                     } else if theme::light() {
-                        0xdadada
+                        0xeeeeee
                     } else {
-                        0x575757
+                        0x343434
                     }))
                     .when(enabled || self.running, |d| {
                         d.cursor_pointer()
@@ -1722,7 +1788,8 @@ impl Desktop {
                 list = list.child(self.device_panel(cx));
             }
             "overview" | "memories" => {
-                layer = layer.bg(rgba(0x00000055)).justify_end().p(px(14.));
+                layer = layer.bg(rgba(0x00000055)).justify_end().p(px(14.))
+                    .when(integrated_caption(w), |d| d.pt(px(HEADER_HEIGHT + 6.)));
                 card = card
                     .w(px(420.))
                     .h_full()
@@ -2048,7 +2115,7 @@ impl Desktop {
                 );
             }
             "logs" => {
-                layer = layer.justify_end().pt(px(46.)).pr(px(20.));
+                layer = layer.justify_end().pt(px(if integrated_caption(w) { HEADER_HEIGHT + 4. } else { 46. })).pr(px(20.));
                 card = card.w(px(500.)).child(
                     row("back")
                         .child("‹  Environment")
@@ -2062,7 +2129,7 @@ impl Desktop {
             "browser-preview" | "review" | "patch" | "browse" => {
                 layer = layer
                     .justify_end()
-                    .pt(px(46.))
+                    .pt(px(if integrated_caption(w) { HEADER_HEIGHT + 4. } else { 46. }))
                     .pr(px(self.rail_width() + 12.));
                 card = card
                     .w(px((width - self.rail_width() - 24.)
@@ -2072,7 +2139,7 @@ impl Desktop {
             "background" => {
                 layer = layer
                     .justify_end()
-                    .pt(px(46.))
+                    .pt(px(if integrated_caption(w) { HEADER_HEIGHT + 4. } else { 46. }))
                     .pr(px(22. + self.rail_width()));
                 card = card
                     .w(px(360.))

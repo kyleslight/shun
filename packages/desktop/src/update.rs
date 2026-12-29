@@ -564,24 +564,17 @@ impl Updater {
         }
     }
     pub fn control(&self, cx: &Context<Desktop>) -> Option<impl IntoElement> {
-        let label = match &self.state {
+        let (symbol, label) = match &self.state {
             State::Idle => return None,
-            State::Available(v) => format!("{} v{v}", theme::tr("Update", "更新")),
-            State::Downloading(n) => format!("{} {n}%", theme::tr("Downloading", "下载中")),
-            State::Ready(true) => theme::tr("Restart", "重启更新").into(),
-            State::Ready(false) => theme::tr("Review update", "确认更新").into(),
-            State::Retry => theme::tr("Retry", "重试更新").into(),
+            State::Available(v) => (Some(icon!("app-update", 16.)), v.clone()),
+            State::Downloading(n) => (Some(icon!("download", 15.)), format!("{n}%")),
+            State::Ready(true) => (None, theme::tr("Restart", "重启更新").into()),
+            State::Ready(false) => (None, theme::tr("Review", "确认更新").into()),
+            State::Retry => (Some(icon!("refresh-cw", 14.)), theme::tr("Retry", "重试").into()),
         };
         let busy = matches!(self.state, State::Downloading(_));
         Some(
-            div()
-                .id("app-update")
-                .ml_auto()
-                .min_w_0()
-                .truncate()
-                .text_size(px(11.))
-                .text_color(rgb(theme::accent()))
-                .child(label)
+            chrome::update_control(symbol, label)
                 .when(!busy, |d| {
                     d.cursor_pointer().on_click(cx.listener(|s, _, _, cx| {
                         let u = &mut s.updater;

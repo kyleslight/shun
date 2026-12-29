@@ -104,6 +104,7 @@ impl Preview {
     ) -> impl IntoElement {
         let (offset, sz) = self.bounds(w);
         let origin = w.viewport_size().center() - sz.center() + offset;
+        let controls_top = if chrome::integrated_caption(w) { chrome::HEADER_HEIGHT + 8. } else { 14. };
         let t = motion::ease(self.opened.elapsed().as_secs_f32() / 0.18);
         if t < 1. {
             w.request_animation_frame()
@@ -213,7 +214,7 @@ impl Preview {
             .children(std::iter::once(self.path.clone()).chain(self.alternate.clone()).enumerate().map(|(i, path)| {
                 let drawing = self.drawing.clone();
                 let paired = self.alternate.is_some();
-                div().id(("download-image", i)).absolute().top(px(14.)).right(px(54. + 78. * i as f32))
+                div().id(("download-image", i)).absolute().top(px(controls_top)).right(px(54. + 78. * i as f32))
                     .h(px(32.)).w(px(if paired { 70. } else { 32. })).rounded(px(10.)).flex().items_center().justify_center()
                     .bg(rgba(0x00000059)).cursor_pointer().hover(|d| d.bg(rgba(0xffffff26)))
                     .child(icon!("download", 16.).text_color(rgb(0xf3f3f3)))
@@ -231,7 +232,7 @@ impl Preview {
             .child(
                 div()
                     .absolute()
-                    .top(px(14.))
+                    .top(px(controls_top))
                     .right(px(14.))
                     .size(px(32.))
                     .rounded(px(10.))
